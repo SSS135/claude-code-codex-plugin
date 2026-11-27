@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.17
+
+Fixed:
+
+- Codex sub-agent threads no longer pile up in the daemon. Codex subscribes the bridge to every thread a job spawns with `spawn_agent` and unloads none while it stays subscribed, so each sub-agent kept its MCP servers (computer-use's `cua_repl` among them) until the daemon exited; a day of jobs left dozens of such processes. When the plugin releases a job's thread, the daemon now unsubscribes its sub-agents at any depth too, a running one once its turn ends unless the job runs again first.
+- A turn that ended during a plugin reload releases its thread once the reattached daemon replays its end; before, the reloaded plugin skipped the release and the thread stayed loaded.
+- The agent list the plugin posts on every agent spawn, Codex or not, no longer keeps an idle daemon from exiting after 10 minutes.
+- On Windows, a relay or launcher killed while it starts its child (a session that ends as it starts) left that `--launch` or `--daemon` process suspended for good: Node creates a detached child suspended and resumes it after creation. Each daemon now ends such processes once at start.
+
 ## 1.0.16
 
 Changed:

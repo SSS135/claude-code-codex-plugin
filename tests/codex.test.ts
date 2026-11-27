@@ -1362,6 +1362,23 @@ test('after a reload the registry comes back from the store and live turns reatt
   done(fake)
 })
 
+test("after a reload a turn that ended while no relay was attached still releases its thread on the daemon's connection", async ($, on) => {
+  const fake = fakeBridge(on, {
+    agents: {
+      aaa111: {
+        id: 'aaa111', name: 'alive', status: 'running', threadId: 'th-old', model: 'gpt-6-luna', effort: 'low', sandbox: 'workspace-write', approvals: 'ask', cwd: '/work',
+        currentTurnId: 'turn-9', lastTurnId: null, lastTurnStatus: null, lastMessage: '', activity: 'x', lastCommand: '',
+        tokens: 0, error: null, digest: [], startedAt: 1, updatedAt: 1, turnStartedAt: 1, turnEndedAt: 0, sessionId: 'session-1',
+      },
+    },
+  })
+  await start($, fake, { reattached: true, active: {} })
+  push(fake, note('turn/completed', { threadId: 'th-old', turn: { id: 'turn-9', status: 'completed', items: [] } }))
+  await until(fake, async () => releases(fake).length === 1, 'the release')
+  expect(releases(fake)).toEqual([{ threadId: 'th-old' }])
+  done(fake)
+})
+
 const savedAgent = (id: string, extra: Partial<CodexAgent> = {}): CodexAgent => ({
   id, name: `Saved ${id}`, description: 'saved work', threadId: `th-${id}`, model: 'gpt-6.1-sol',
   effort: 'high', sandbox: 'full-access', approvals: 'ask', cwd: '/work', status: 'running',

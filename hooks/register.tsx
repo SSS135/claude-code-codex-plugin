@@ -1375,8 +1375,9 @@ async function onReady($: Engine, address: string, reattached: boolean, active: 
   const agents = await update($, agentsAtom, all => Object.fromEntries(Object.entries(all).map(([id, agent]) => {
     if (agent.sessionId !== sessionId || !isLive(agent)) return [id, agent]
     const turnId = active[agent.threadId]
+    // A reattached daemon holds the thread on its connection, its turn running or its end buffered: that end releases it.
+    if (turnId || reattached) loadedThreads.add(agent.threadId)
     if (turnId) {
-      loadedThreads.add(agent.threadId)
       return [id, { ...agent, status: 'running', currentTurnId: turnId, updatedAt: Math.max(now, agent.updatedAt + 1) }]
     }
     // A reattached daemon replays the turn's end from its buffer; a new one never saw it.

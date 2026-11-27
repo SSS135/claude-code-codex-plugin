@@ -51,7 +51,12 @@
 //           timestamped line each, to <dir>.log beside the directory, so the log
 //           outlives the daemon that wrote it. Codex stops a thread's MCP servers (scripts/codex-msg among them)
 //           when it unloads the thread, and all of them when it exits; off
-//           Windows the daemon then ends what is left of codex's process group. It also
+//           Windows the daemon then ends what is left of codex's process group. Codex
+//           subscribes this connection to each sub-agent thread a job spawns and unloads
+//           none until it is unsubscribed, so when the plugin unsubscribes a job's thread
+//           the daemon unsubscribes its sub-agents too, each still running once its turn ends.
+//           On Windows it ends, once at start, bridge processes left suspended since their
+//           start (reapSuspended). It also
 //           stops daemons of bridge builds that predate this lifecycle (their
 //           directory is the bare session key) once it has seen them run no
 //           turn for LEGACY_IDLE_MS.
@@ -148,6 +153,32 @@ const stopCodex = async codex => {
     if (!signalGroup(0)) return
   }
   signalGroup('SIGKILL')
+}
+
+/**
+ * Ends bridge processes that never ran. On Windows Node creates a detached child suspended and resumes it only
+ * after CreateProcess returns, so a relay or launcher killed in between (a session that ends as it starts) leaves
+ * its child suspended for good: it can neither run nor notice that its parent is gone. Only `--launch` and
+ * `--daemon` processes of a bridge whose every thread has been suspended since a start over a minute ago are ended.
+ */
+const reapSuspended = log => {
+  const script = [
+    `Get-CimInstance Win32_Process -Filter "Name='node.exe'"`,
+    `Where-Object { $_.CommandLine -match '[\\\\/]bridge\\.mjs"? --(launch|daemon) ' -and $_.CreationDate -lt (Get-Date).AddMinutes(-1) }`,
+    `Where-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; $p -and @($p.Threads | Where-Object { $_.ThreadState -ne 'Wait' -or $_.WaitReason -ne 'Suspended' }).Count -eq 0 }`,
+    'ForEach-Object { $_.ProcessId }',
+  ].join(' | ')
+  const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+  setTimeout(() => ps.kill(), 60_000).unref()
+  let out = ''
+  ps.stdout.setEncoding('utf8').on('data', chunk => (out += chunk))
+  ps.on('error', error => log(`cannot look for suspended bridge processes: ${error.message}`))
+  ps.on('close', () => {
+    for (const pid of out.split(/\s+/).filter(Boolean).map(Number)) {
+      stopTree(pid)
+      log(`ended bridge process ${pid}: suspended since its start`)
+    }
+  })
 }
 
 const isAlive = pid => {
@@ -286,6 +317,7 @@ async function daemon(codexPath, dir) {
   const active = new Map() // threadId -> running turnId
   const lastTurn = new Map() // threadId -> last completed turn
   const subAgents = new Map() // threadId -> Set of the sub-agent threads it spawned (Codex's spawn_agent)
+  const releaseAtTurnEnd = new Set() // sub-agent threads of a released job, unsubscribed once their running turn ends
   const failedHolds = new Map() // threadId -> timer of a failed turn/completed held back
   const waiters = new Map() // threadId -> Set<(value) => void>
   const mailboxes = new Map() // codex-msg key -> {text, to?} not yet read
@@ -377,8 +409,34 @@ async function daemon(codexPath, dir) {
     else if (!isNoise(method)) emit({ type: 'notification', method, params })
   }
 
+  /** The sub-agent threads `threadId` spawned, at any depth. */
+  const descendants = threadId => {
+    const seen = new Set([threadId])
+    for (const queue = [threadId]; queue.length > 0; ) {
+      for (const child of subAgents.get(queue.shift()) ?? []) {
+        if (seen.has(child)) continue
+        seen.add(child)
+        queue.push(child)
+      }
+    }
+    seen.delete(threadId)
+    return seen
+  }
+
+  /** Unsubscribes the sub-agents of a thread the plugin released, so Codex unloads them and stops their MCP servers. */
+  const releaseSubAgents = threadId => {
+    for (const child of descendants(threadId)) {
+      if (active.has(child)) releaseAtTurnEnd.add(child)
+      else void rpc('thread/unsubscribe', { threadId: child })
+    }
+  }
+
   const endTurn = params => {
     active.delete(params.threadId)
+    if (releaseAtTurnEnd.delete(params.threadId)) {
+      void rpc('thread/unsubscribe', { threadId: params.threadId })
+      releaseSubAgents(params.threadId)
+    }
     lastTurn.set(params.threadId, params.turn)
     lastUse = Date.now()
     emit({ type: 'notification', method: 'turn/completed', params })
@@ -456,6 +514,7 @@ async function daemon(codexPath, dir) {
   if (init.error) return shutdown(1, `initialize failed: ${JSON.stringify(init.error)}`)
   writeCodex({ method: 'initialized' })
   log(`codex initialized${init.result?.userAgent ? ` (${init.result.userAgent})` : ''}`)
+  if (IS_WINDOWS) reapSuspended(log)
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -465,7 +524,8 @@ async function daemon(codexPath, dir) {
         if (!url.pathname.startsWith(`/${secret}/`)) return sendJson(res, 403, { error: { message: 'forbidden' } })
         url.pathname = url.pathname.slice(secret.length + 1)
       }
-      if (url.pathname !== '/events') {
+      // The plugin posts the roster on every agent spawn, Codex or not: that alone keeps no idle codex running.
+      if (url.pathname !== '/events' && url.pathname !== '/roster') {
         inFlight += 1
         lastUse = Date.now()
         res.on('close', () => {
@@ -507,8 +567,14 @@ async function daemon(codexPath, dir) {
       if (url.pathname === '/rpc') {
         if (typeof body.method !== 'string') return sendJson(res, 400, { error: { message: 'method required' } })
         const answer = await rpc(body.method, body.params, body.timeoutMs ?? 60_000)
-        if (body.method === 'turn/start' && answer.result?.turn?.id && body.params?.threadId) {
-          active.set(body.params.threadId, answer.result.turn.id)
+        const threadId = body.params?.threadId
+        if (body.method === 'turn/start' && answer.result?.turn?.id && threadId) {
+          active.set(threadId, answer.result.turn.id)
+        }
+        if (body.method === 'thread/unsubscribe' && threadId) releaseSubAgents(threadId)
+        // A job working again keeps its sub-agents.
+        if ((body.method === 'thread/resume' || body.method === 'turn/start') && threadId) {
+          for (const child of descendants(threadId)) releaseAtTurnEnd.delete(child)
         }
         return sendJson(res, 200, answer)
       }
@@ -545,15 +611,7 @@ async function daemon(codexPath, dir) {
       if (url.pathname === '/subagents') {
         // Turn/interrupt ends a thread's turn alone: its sub-agents, and theirs, run on.
         const running = {}
-        const seen = new Set([body.threadId])
-        for (const queue = [body.threadId]; queue.length > 0; ) {
-          for (const child of subAgents.get(queue.shift()) ?? []) {
-            if (seen.has(child)) continue
-            seen.add(child)
-            queue.push(child)
-            if (active.has(child)) running[child] = active.get(child)
-          }
-        }
+        for (const child of descendants(body.threadId)) if (active.has(child)) running[child] = active.get(child)
         return sendJson(res, 200, { active: running })
       }
       if (url.pathname === '/msg') {

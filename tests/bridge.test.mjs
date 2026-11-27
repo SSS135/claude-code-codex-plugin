@@ -26,6 +26,7 @@ if (process.env.FAKE_CODEX_CHILD_PID) {
 const send = message => process.stdout.write(JSON.stringify(message) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line)
+  if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({ method: message.method, params: message.params }) + '\\n')
   if (message.method === 'test/exit') process.exit(0)
   if (message.method === 'test/emit') message.params.messages.forEach(send)
   if (message.id !== undefined) send({ id: message.id, result: {} })
@@ -385,5 +386,45 @@ test("a sub-agent's note after its parent's turn ended does not revive the paren
     assert.deepEqual((await call(address, 'POST', '/subagents', { threadId: 'kid' })).active, { grandkid: 'g1' })
   } finally {
     await stop()
+  }
+})
+
+test("releasing a job's thread unsubscribes its sub-agents at any depth, a running one once its turn ends; a resumed job keeps them", async () => {
+  const requests = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-requests-')), 'log')
+  const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests })
+  try {
+    const emit = messages => call(address, 'POST', '/rpc', { method: 'test/emit', params: { messages } })
+    const spawned = (parent, turnId, child) => note('item/completed', { threadId: parent, turnId, item: { type: 'subAgentActivity', id: `s-${child}`, kind: 'started', agentThreadId: child, agentPath: '/root/x' } })
+    const unsubscribed = () => fs.readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(one => one.method === 'thread/unsubscribe').map(one => one.params.threadId)
+    const settle = () => new Promise(resolve => setTimeout(resolve, 200))
+    await emit([
+      note('turn/started', { threadId: 'lead', turn: { id: 't1' } }),
+      spawned('lead', 't1', 'kid'),
+      note('turn/started', { threadId: 'kid', turn: { id: 'k1' } }),
+      spawned('kid', 'k1', 'grandkid'),
+      note('turn/started', { threadId: 'grandkid', turn: { id: 'g1' } }),
+      turn('grandkid', 'g1', 'completed'),
+      spawned('lead', 't1', 'busy'),
+      note('turn/started', { threadId: 'busy', turn: { id: 'b1' } }),
+      turn('kid', 'k1', 'completed'),
+      turn('lead', 't1', 'completed'),
+    ])
+    await call(address, 'POST', '/rpc', { method: 'thread/unsubscribe', params: { threadId: 'lead' } })
+    await settle()
+    assert.deepEqual(unsubscribed().sort(), ['grandkid', 'kid', 'lead'])
+    await emit([turn('busy', 'b1', 'completed')])
+    await settle()
+    assert.deepEqual(unsubscribed().sort(), ['busy', 'grandkid', 'kid', 'lead'])
+
+    // Released while its sub-agent runs, then resumed before that turn ends: the sub-agent stays subscribed.
+    await emit([note('turn/started', { threadId: 'lead2', turn: { id: 'u1' } }), spawned('lead2', 'u1', 'kid2'), note('turn/started', { threadId: 'kid2', turn: { id: 'v1' } }), turn('lead2', 'u1', 'completed')])
+    await call(address, 'POST', '/rpc', { method: 'thread/unsubscribe', params: { threadId: 'lead2' } })
+    await call(address, 'POST', '/rpc', { method: 'thread/resume', params: { threadId: 'lead2' } })
+    await emit([turn('kid2', 'v1', 'completed')])
+    await settle()
+    assert.deepEqual(unsubscribed().filter(id => id.endsWith('2')), ['lead2'])
+  } finally {
+    await stop()
+    fs.rmSync(path.dirname(requests), { recursive: true, force: true, maxRetries: 5 })
   }
 })
