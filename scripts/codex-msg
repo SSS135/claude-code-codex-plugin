@@ -84,7 +84,7 @@ async function call(params) {
   const to = typeof args.to === 'string' && args.to.trim() !== '' && args.to.trim() !== 'main' ? args.to.trim() : undefined
   const { error } = await post('/msg', to ? { key, text, to } : { key, text })
   if (error) return textResult(error, true)
-  return textResult(`Sent to ${to ?? 'the main session'}. A reply, if any, arrives as a new user message.`)
+  return textResult(`Queued for ${to ?? 'the main session'}. If Claude Code refuses it, a "not delivered" notice arrives as a new user message; a reply, if any, arrives the same way.`)
 }
 
 readline.createInterface({ input: process.stdin }).on('line', async line => {

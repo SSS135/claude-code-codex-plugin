@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.18
+
+Fixed:
+
+- A Codex message that Claude Code refused to relay is no longer lost silently (#21). `message_agent` answered "Sent" as soon as the bridge queued the text, and the wrapper never read what its `SendMessage` relay returned, so where the plugin's `tool.check` allow does not count (a managed `cc-plugin-sec-default` without `allowModsToOverrideDenyRules`) a prompt auto mode could not answer or the user's denial dropped the message while Codex believed it delivered. The wrapper now reads the relay's outcome on its next step and tells Codex `Message to <name> not delivered` with the engine's reason; for the copy of a peer-resumed job's result to `main` (#18) it logs the refusal for the user instead of starting a new Codex turn. `message_agent` now answers that the message was queued.
+
 ## 1.0.17
 
 Fixed:

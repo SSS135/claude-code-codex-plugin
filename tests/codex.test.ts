@@ -64,6 +64,8 @@ type Fake = {
   targets: string[]
   /** Transcript lines and toasts the person saw. */
   shown: string[]
+  /** Every ui.log line but debug ones. */
+  logs: string[]
   /** What model/list answers: [id, efforts], in any order. */
   models: [string, string[]][]
   clock: MockClock
@@ -132,6 +134,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     disk: JSON.parse(JSON.stringify(disk)),
     targets: [],
     shown: [],
+    logs: [],
     models: [
       ['gpt-6-luna', EFFORTS],
       ['gpt-6.1-sol', [...EFFORTS, 'ultra']],
@@ -189,6 +192,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('fs.read', (_$, e) => (posixPath(e.path) in fake.files ? { value: fake.files[posixPath(e.path)] as string } : { deny: `no file ${e.path}` }))
   on('ui.log', (_$, e) => {
     if (e.to === 'transcript') fake.shown.push(e.text)
+    if (e.to !== 'debug') fake.logs.push(e.text)
     return { value: undefined }
   })
   on('ui.toast', (_$, e) => {
@@ -823,6 +827,50 @@ test('a message to a name no agent has is not sent; Codex is told instead', { ti
   expect(fake.rpcs.filter(rpc => rpc.method === 'turn/steer').map(rpc => (rpc.params.input as { text: string }[])[0]?.text)).toEqual([
     'Message to ghost not delivered: no agent of this session has that name. list_agents shows the agents you can message.',
   ])
+  done(fake)
+})
+
+/** a1 relays Codex's message to peer_b; the SendMessage call's id is returned. */
+async function relayToPeer($: Engine, fake: ReturnType<typeof fakeBridge>): Promise<string> {
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'peer_a' })
+  await spawn($, fake, 'sleep 20', { name: 'peer_b' })
+  fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'peer_b' }] }]
+  await awaitCall($, 'a1')
+  const relay = await step($, 'a1', 1)
+  expect(relay.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
+  return (relay.chunks[0] as { id: string }).id
+}
+
+const steersOn = (fake: ReturnType<typeof fakeBridge>, threadId: string) =>
+  fake.rpcs.filter(rpc => rpc.method === 'turn/steer' && rpc.params.threadId === threadId).map(rpc => (rpc.params.input as { text: string }[])[0]?.text)
+
+test('a relayed message Claude Code refused comes back to Codex as not delivered, once (#21)', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  const id = await relayToPeer($, fake)
+  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
+  expect((await step($, 'a1', 2)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(steersOn(fake, 'th-1')).toEqual(['Message to peer_b not delivered: denied'])
+  await step($, 'a1', 3)
+  expect(steersOn(fake, 'th-1')).toHaveLength(1)
+  done(fake)
+})
+
+test('a relayed message Claude Code delivered sends Codex nothing', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  const id = await relayToPeer($, fake)
+  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'Message sent' }] }]
+  await step($, 'a1', 2)
+  expect(steersOn(fake, 'th-1')).toEqual([])
+  done(fake)
+})
+
+test("a relay's outcome is skipped when the Workflow transcript is unreadable", { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await relayToPeer($, fake)
+  fake.messagesDeny = 'unreadable Workflow transcript'
+  expect((await step($, 'a1', 2)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(steersOn(fake, 'th-1')).toEqual([])
   done(fake)
 })
 
@@ -2206,6 +2254,30 @@ async function advanceUntil(fake: Fake, pending: Promise<unknown>, ms: number): 
   void pending.then(() => (isSettled = true), () => (isSettled = true))
   for (let moved = 0; moved < ms && !isSettled; moved += 1_000) await fake.clock.advance(1_000)
 }
+
+test("a refused copy of a peer-resumed wrapper's result is logged for the user, and Codex starts no turn (#21)", { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'peer_a' })
+  await spawn($, fake, 'sleep 20', { name: 'lead' })
+  push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-2', status: 'interrupted' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'interrupted', 'interrupted')
+  await finalOf($, 'a2', 1)
+  push(fake, note('item/started', { threadId: 'th-2', turnId: 'turn-2', item: { type: 'reasoning' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'running', 'running again')
+  expect(await $.session.send({ to: 'lead', text: 'ping', origin: { kind: 'model' }, agentId: 'a1' } as never)).toEqual({ isDelivered: true })
+  expect(await $.agent.spawn(spawnInput('ping', { name: 'lead', resume: { agentId: 'a2' } }))).toMatchObject({ agentId: 'a2' })
+  fake.waitQueue = [completed('turn-2', 'DONE')]
+  await awaitCall($, 'a2')
+  const copy = await step($, 'a2', 2)
+  const id = (copy.chunks[0] as { id: string }).id
+  fake.messages.a2 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
+  const rpcs = fake.rpcs.length
+  expect(await finalOf($, 'a2', 3)).toBe('DONE')
+  expect(fake.logs).toContain("codex: lead's result to main was not delivered: denied. codex_result lead reads it.")
+  expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+  done(fake)
+})
 
 test('two spawns while the bridge starts: a first turn whose start outlasts a hook budget still starts', { timeoutMs: 40_000 }, async ($, on) => {
   const fake = fakeBridge(on)

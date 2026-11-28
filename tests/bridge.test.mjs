@@ -154,7 +154,7 @@ test('codex-msg: message_agent queues {text, to} for the job, list_agents reads 
   const tool = async (name, args) => (await request('tools/call', { name, arguments: args })).result
   try {
     assert.deepEqual((await request('tools/list', {})).result.tools.map(one => one.name), ['message_agent', 'list_agents'])
-    assert.equal((await tool('message_agent', { text: 'ping', to: 'peer_b' })).content[0].text, 'Sent to peer_b. A reply, if any, arrives as a new user message.')
+    assert.equal((await tool('message_agent', { text: 'ping', to: 'peer_b' })).content[0].text, 'Queued for peer_b. If Claude Code refuses it, a "not delivered" notice arrives as a new user message; a reply, if any, arrives the same way.')
     await tool('message_agent', { text: 'question', to: 'main' })
     const waited = await call(address, 'POST', '/wait', { threadId: 'th-x', msgKey: 'key-1', timeoutMs: 1000 })
     assert.deepEqual(waited, { status: 'message', messages: [{ text: 'ping', to: 'peer_b' }, { text: 'question' }] })
