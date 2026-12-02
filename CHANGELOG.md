@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.0.19
+
+Breaking:
+
+- Needs Claude Code 2.1.326 or newer, the first with `$.agent.call`.
 
 Fixed:
 

@@ -244,7 +244,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('fs.exists', (_$, e) => ({ value: posixPath(e.path) in fake.files }))
   on('fs.read', async (_$, e) => {
     // A stopper plugin's wait for the person's stop: refused at once while the test holds no stop.
-    if (e.path === STOP_PATH) {
+    if (posixPath(e.path) === STOP_PATH) {
       if (fake.stop === null) return { deny: 'no stop' }
       await fake.stop
       return { value: '' }
