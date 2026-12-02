@@ -1,6 +1,6 @@
 import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import type { Engine, MockClock } from 'claude-code/testing'
+import type { Engine, MockClock, Plugin } from 'claude-code/testing'
 
 import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
 import type { CodexAgent } from '../types'
@@ -89,6 +89,24 @@ type Fake = {
   turnStartRefusals: Record<string, number>
   /** What /subagents answers: the running turns of the sub-agents a job's thread spawned, by thread. */
   subAgents: Record<string, string>
+  /** Tool calls the plugin made as an agent ($.agent.call), in order. */
+  agentCalls: { tool: string; input: Record<string, unknown>; agentId?: string }[]
+  /** Makes the next $.agent.call refused with this, as a permission rule, sec-default or auto mode refuses one. */
+  agentCallDeny: string | null
+  /** Makes the next $.agent.call's tool answer this error, as SendMessage's own failure does. */
+  agentCallError: string | null
+  /** Makes the next $.agent.call's SendMessage answer that a session.send hook refused it, with this reason. */
+  agentCallNotSent: string | null
+  /** Holds each $.agent.call until this settles: what happens while a relay waits on a verdict. */
+  agentCallHold: Promise<void> | null
+  /** $.agent.calls a stop cut, which resolved { deny } with the signal aborted. */
+  agentCallCuts: number
+  /** How many $.agent.calls, counted from the first, pass agentCallHold before it holds. */
+  agentCallsUnheld: number
+  /** The person's stop: once it settles, a stopper plugin ends the step in flight (STOP_PATH). */
+  stop: Promise<void> | null
+  /** The agent.list call, counted from the next, that fails once (1 is the next one). */
+  listFailsAt: number
 }
 
 /** The engine resolves a path on the host's root: on Windows '/work/x' arrives as 'C:\work\x'. */
@@ -148,6 +166,15 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     processRunError: null,
     turnStartRefusals: {},
     subAgents: {},
+    agentCalls: [],
+    agentCallDeny: null,
+    agentCallError: null,
+    agentCallNotSent: null,
+    agentCallHold: null,
+    agentCallCuts: 0,
+    agentCallsUnheld: 0,
+    stop: null,
+    listFailsAt: 0,
   }
   // The engine beneath the plugin.
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -167,7 +194,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     fake.agentList.push({ id: agentId, type: e.subagentType, ...(e.name ? { name: e.name } : {}) })
     return { model: 'claude-haiku-4-5', agentId }
   })
-  on('agent.list', () => (fake.listError !== null ? { deny: fake.listError } : {
+  on('agent.list', () => (fake.listError !== null || (fake.listFailsAt > 0 && --fake.listFailsAt === 0) ? { deny: fake.listError ?? 'agent list unavailable' } : {
     value: fake.agentList.map(agent => ({ ...agent, description: '', status: 'running' as const, kind: 'local_agent' as const, taskStatus: 'running' as const, label: '', startTime: 0, cwd: '/work', tokenCount: 0, tokenSamples: [], hasRow: true })),
   }))
   on('session.messages', (_$, e) => fake.messagesDeny ? { value: { deny: fake.messagesDeny } } : { value: fake.messages[(e as { agentId?: string }).agentId ?? ''] ?? [] })
@@ -180,6 +207,32 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     fake.delivered.push({ to: e.to, text: e.text })
     return { isDelivered: true as const }
   })
+  // An agent's own tool call ($.agent.call): a refusal resolves { deny }, as the engine's does, and so
+  // does a call the caller's signal cut while it waited on a verdict. The SendMessage tool's delivery
+  // (session.send from that agent's loop) is a test's own step: a hook here calls nothing on $.
+  on('agent.call', async (_$, e, next) => {
+    fake.agentCalls.push({ tool: e.tool, input: JSON.parse(JSON.stringify(e.input)), ...(e.agentId === undefined ? {} : { agentId: e.agentId }) })
+    const isHeld = fake.agentCalls.length > fake.agentCallsUnheld
+    if (fake.agentCallHold && isHeld && !next.signal.aborted) await Promise.race([fake.agentCallHold, new Promise<void>(resolve => next.signal.addEventListener('abort', () => resolve(), { once: true }))])
+    if (next.signal.aborted) {
+      fake.agentCallCuts += 1
+      return { value: { deny: 'The SendMessage call was stopped' } }
+    }
+    const deny = fake.agentCallDeny
+    const error = fake.agentCallError
+    fake.agentCallDeny = null
+    fake.agentCallError = null
+    if (deny !== null) return { value: { deny } }
+    if (error !== null) return { value: { isError: true as const, result: error, text: error } }
+    const notSent = fake.agentCallNotSent
+    fake.agentCallNotSent = null
+    // A session.send hook's refusal: SendMessage answers success false, and no isError (checked live on 2.1.333).
+    if (notSent !== null) {
+      const result = { success: false, message: `Not sent: a plugin hook refused it (${notSent}).` }
+      return { value: { result, text: JSON.stringify(result) } }
+    }
+    return { value: { result: { success: true }, text: 'Message sent' } }
+  })
   on('turn.step', async function* (_$, e) {
     fake.modelSteps += 1
     yield { kind: 'text' as const, index: 0, text: 'from Claude' }
@@ -189,7 +242,15 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('session.cwd', () => ({ value: '/work/app' }))
   on('session.root', () => ({ value: '/work' }))
   on('fs.exists', (_$, e) => ({ value: posixPath(e.path) in fake.files }))
-  on('fs.read', (_$, e) => (posixPath(e.path) in fake.files ? { value: fake.files[posixPath(e.path)] as string } : { deny: `no file ${e.path}` }))
+  on('fs.read', async (_$, e) => {
+    // A stopper plugin's wait for the person's stop: refused at once while the test holds no stop.
+    if (e.path === STOP_PATH) {
+      if (fake.stop === null) return { deny: 'no stop' }
+      await fake.stop
+      return { value: '' }
+    }
+    return posixPath(e.path) in fake.files ? { value: fake.files[posixPath(e.path)] as string } : { deny: `no file ${e.path}` }
+  })
   on('ui.log', (_$, e) => {
     if (e.to === 'transcript') fake.shown.push(e.text)
     if (e.to !== 'debug') fake.logs.push(e.text)
@@ -745,7 +806,7 @@ test('a failed or lost Codex turn ends the wrapper with the reason', { timeoutMs
   done(fake)
 })
 
-test('a codex-msg message returns codex_await early and goes to main as the agent\'s own SendMessage, verbatim', { timeoutMs: 20_000 }, async ($, on) => {
+test('a codex-msg message returns codex_await early and goes to main as the agent\'s own SendMessage call, verbatim (#21)', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
   const agent = await spawn($, fake)
@@ -754,28 +815,24 @@ test('a codex-msg message returns codex_await early and goes to main as the agen
   expect((await awaitCall($, 'a1')).result).toBe(`Codex sent a message for main:\n\n${question}`)
   expect(fake.waits.map(wait => wait.msgKey)).toEqual([agent.msgKey, agent.msgKey])
 
+  // The relay is a1's own call ($.agent.call), judged by the engine as its model's call would be: no step
+  // the plugin answers carries a SendMessage call, which auto mode's classifier gives no verdict for.
   const relay = await step($, 'a1', 1)
-  expect(relay.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
-  const input = JSON.parse(relay.chunks.filter(chunk => chunk.kind === 'input').map(chunk => (chunk as { json: string }).json).join(''))
-  expect(input).toEqual({ to: 'main', summary: 'Codex: Which DB should I use?', message: question })
-  expect(relay.result).toMatchObject({ toolUses: [{ name: 'SendMessage', input }], stopReason: 'tool_use' })
-  // The plugin allows its own relay call once (auto mode has no classifier verdict for a step no model made); nothing else.
-  const relayId = (relay.chunks[0] as { id: string }).id
-  const check = (tool_use_id: string) => $.tool.check({ tool: 'SendMessage', input, tool_use_id, agentId: 'a1' } as never)
-  expect(await check(relayId)).toMatchObject({ decision: 'allow' })
-  expect(await check(relayId)).toMatchObject({ decision: 'ask' })
-  expect(await check('toolu_other')).toMatchObject({ decision: 'ask' })
+  expect(relay.result.toolUses.map(use => use.name)).toEqual(['mcp__codex__codex_await'])
+  expect(relay.chunks.some(chunk => chunk.kind === 'tool' && chunk.name === 'SendMessage')).toBe(false)
+  expect(fake.agentCalls).toEqual([{ tool: 'SendMessage', input: { to: 'main', summary: 'Codex: Which DB should I use?', message: question }, agentId: 'a1' }])
+  // The plugin lifts no permission check on SendMessage: that allow is what sec-default discards.
+  expect(await $.tool.check({ tool: 'SendMessage', input: fake.agentCalls[0]!.input, tool_use_id: 'toolu_any', agentId: 'a1' } as never)).toMatchObject({ decision: 'ask' })
   expect((await agentsOf(fake)).a1?.outbox).toEqual([])
   expect(fake.disk.a1?.digest).toEqual(['message to main: Which DB should I use?'])
+  expect(steersOn(fake, 'th-1')).toEqual([])
 
-  // Back to waiting; a message sent just before the turn ended goes out ahead of the result.
-  expect((await step($, 'a1', 2)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  // A message sent just before the turn ended goes out ahead of the result, in the hand-back's step.
   fake.waitQueue = [completed('turn-1', 'RESULT'), { status: 'message', messages: ['late note'] }]
   expect((await awaitCall($, 'a1')).result).toBe('RESULT')
   expect(fake.waits.at(-1)).toMatchObject({ threadId: 'th-1', msgKey: agent.msgKey, timeoutMs: 1 })
-  const late = await step($, 'a1', 3)
-  expect(JSON.parse((late.chunks.find(chunk => chunk.kind === 'input') as { json: string }).json).message).toBe('late note')
-  expect(await finalOf($, 'a1', 4)).toBe('RESULT')
+  expect(await finalOf($, 'a1', 2)).toBe('RESULT')
+  expect(fake.agentCalls.at(-1)).toMatchObject({ tool: 'SendMessage', input: { to: 'main', message: 'late note' }, agentId: 'a1' })
   expect(fake.modelSteps).toBe(0)
   done(fake)
 })
@@ -802,9 +859,8 @@ test('message_agent with `to` goes to that agent as the job\'s own SendMessage; 
   await spawn($, fake, 'sleep 20', { name: 'peer_b' })
   fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'peer_b' }] }]
   expect((await awaitCall($, 'a1')).result).toBe('Codex sent a message for peer_b:\n\nping')
-  const relay = await step($, 'a1', 1)
-  expect(inputOf(relay.chunks)).toEqual({ to: 'peer_b', summary: 'Codex: ping', message: 'ping' })
-  expect(await $.tool.check({ tool: 'SendMessage', input: inputOf(relay.chunks), tool_use_id: (relay.chunks[0] as { id: string }).id, agentId: 'a1' } as never)).toMatchObject({ decision: 'allow' })
+  await step($, 'a1', 1)
+  expect(fake.agentCalls).toEqual([{ tool: 'SendMessage', input: { to: 'peer_b', summary: 'Codex: ping', message: 'ping' }, agentId: 'a1' }])
   expect(fake.disk.a1?.digest).toEqual(['message to peer_b: ping'])
 
   // The engine delivers it from a1's loop: Codex peer_b reads who wrote.
@@ -830,47 +886,230 @@ test('a message to a name no agent has is not sent; Codex is told instead', { ti
   done(fake)
 })
 
-/** a1 relays Codex's message to peer_b; the SendMessage call's id is returned. */
-async function relayToPeer($: Engine, fake: ReturnType<typeof fakeBridge>): Promise<string> {
+/** a1's Codex turn has a message for peer_b, which a1's next step relays. */
+async function queueToPeer($: Engine, fake: ReturnType<typeof fakeBridge>): Promise<void> {
   await start($, fake)
   await spawn($, fake, 'sleep 20', { name: 'peer_a' })
   await spawn($, fake, 'sleep 20', { name: 'peer_b' })
   fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'peer_b' }] }]
   await awaitCall($, 'a1')
-  const relay = await step($, 'a1', 1)
-  expect(relay.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
-  return (relay.chunks[0] as { id: string }).id
 }
 
 const steersOn = (fake: ReturnType<typeof fakeBridge>, threadId: string) =>
   fake.rpcs.filter(rpc => rpc.method === 'turn/steer' && rpc.params.threadId === threadId).map(rpc => (rpc.params.input as { text: string }[])[0]?.text)
 
-test('a relayed message Claude Code refused comes back to Codex as not delivered, once (#21)', { timeoutMs: 20_000 }, async ($, on) => {
+const NO_VERDICT = 'The server-side auto mode classifier gave no verdict for SendMessage: the request that produced this action did not ask for one.'
+
+test('a relay Claude Code refused comes back to Codex as not delivered, in the same step and once (#21)', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
-  const id = await relayToPeer($, fake)
-  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
-  expect((await step($, 'a1', 2)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
-  expect(steersOn(fake, 'th-1')).toEqual(['Message to peer_b not delivered: denied'])
-  await step($, 'a1', 3)
+  await queueToPeer($, fake)
+  fake.agentCallDeny = NO_VERDICT
+  expect((await step($, 'a1', 1)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(steersOn(fake, 'th-1')).toEqual([`Message to peer_b not delivered: ${NO_VERDICT}`])
+  await step($, 'a1', 2)
   expect(steersOn(fake, 'th-1')).toHaveLength(1)
   done(fake)
 })
 
-test('a relayed message Claude Code delivered sends Codex nothing', { timeoutMs: 20_000 }, async ($, on) => {
+test("a relay whose SendMessage tool answered an error comes back to Codex as not delivered (#21)", { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
-  const id = await relayToPeer($, fake)
-  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'Message sent' }] }]
+  await queueToPeer($, fake)
+  fake.agentCallError = 'peer_b is not accepting messages'
+  await step($, 'a1', 1)
+  expect(steersOn(fake, 'th-1')).toEqual(['Message to peer_b not delivered: peer_b is not accepting messages'])
+  done(fake)
+})
+
+test("a relay a session.send hook refused, which SendMessage answers as success false with no isError, comes back to Codex as not delivered (#21)", { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await queueToPeer($, fake)
+  fake.agentCallNotSent = 'Codex did not take the message: thread busy'
+  expect((await step($, 'a1', 1)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(steersOn(fake, 'th-1')).toEqual(['Message to peer_b not delivered: Not sent: a plugin hook refused it (Codex did not take the message: thread busy).'])
+  expect((await agentsOf(fake)).a1?.outbox).toEqual([])
   await step($, 'a1', 2)
+  expect(fake.agentCalls).toHaveLength(1)
+  expect(steersOn(fake, 'th-1')).toHaveLength(1)
+  done(fake)
+})
+
+test('a delivered relay sends Codex nothing', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await queueToPeer($, fake)
+  await step($, 'a1', 1)
+  expect(fake.agentCalls).toHaveLength(1)
   expect(steersOn(fake, 'th-1')).toEqual([])
   done(fake)
 })
 
-test("a relay's outcome is skipped when the Workflow transcript is unreadable", { timeoutMs: 20_000 }, async ($, on) => {
+test("a relay's outcome does not depend on the transcript, which a Workflow's may not let the plugin read", { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
-  await relayToPeer($, fake)
+  await queueToPeer($, fake)
   fake.messagesDeny = 'unreadable Workflow transcript'
-  expect((await step($, 'a1', 2)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  fake.agentCallDeny = 'denied'
+  expect((await step($, 'a1', 1)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(steersOn(fake, 'th-1')).toEqual(['Message to peer_b not delivered: denied'])
+  done(fake)
+})
+
+/** A promise the test settles: what holds a relay while it waits on a verdict. */
+function gate(): { held: Promise<void>; open: () => void } {
+  let open = () => undefined as void
+  const held = new Promise<void>(resolve => (open = resolve))
+  return { held, open }
+}
+
+/** a1's Codex turn ended with RESULT and these messages queued ahead of it. */
+async function endWithMessages($: Engine, fake: ReturnType<typeof fakeBridge>, messages: unknown[]): Promise<void> {
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'late' })
+  fake.waitQueue = [completed('turn-1', 'RESULT'), { status: 'message', messages }]
+  expect((await awaitCall($, 'a1')).result).toBe('RESULT')
+}
+
+test('a refused relay after the Codex turn ended is logged for the user and starts no turn', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await endWithMessages($, fake, ['late note', { text: 'hello?', to: 'ghost' }])
+  fake.agentCallDeny = 'denied'
+  const rpcs = fake.rpcs.length
+  expect(await finalOf($, 'a1', 1)).toBe('RESULT')
+  expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+  expect(fake.logs).toContain("codex: late's message to main was not delivered: denied. Its Codex turn had ended.")
+  expect(fake.logs).toContain("codex: late's message to ghost was not delivered: no agent of this session has that name. list_agents shows the agents you can message.. Its Codex turn had ended.")
+  done(fake)
+})
+
+test('a message whose relay failed before it was sent stays queued, and the next step sends it', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake)
+  fake.waitQueue = [{ status: 'message', messages: ['ping'] }]
+  await awaitCall($, 'a1')
+  // The step's reconcile reads the agent list first; the relay's recipient lookup is the second read.
+  fake.listFailsAt = 2
+  expect((await step($, 'a1', 1)).result.toolUses[0]?.name).toBe('mcp__codex__codex_await')
+  expect(fake.agentCalls).toEqual([])
+  await step($, 'a1', 2)
+  expect(fake.agentCalls).toMatchObject([{ tool: 'SendMessage', input: { to: 'main', message: 'ping' }, agentId: 'a1' }])
+  expect((await agentsOf(fake)).a1?.outbox).toEqual([])
+  done(fake)
+})
+
+/**
+ * The person's stop of a wrapper's turn, once the test's `fake.stop` settles: a plugin above the one
+ * under test ends the step in flight, which aborts its next.signal, as the engine does. Steps after
+ * that one run on. An inline plugin closes over nothing of the test file, so it waits on the stop
+ * through the fake (a read of STOP_PATH).
+ */
+const stopper: Plugin = {
+  name: 'stopper',
+  tier: 'prepend',
+  register(on) {
+    let hasStopped = false
+    on('turn.step', async function* ($, e, next) {
+      const stream = next(e)
+      const pending = stream.next()
+      const never = new Promise<never>(() => undefined)
+      const stop = hasStopped ? never : $.fs.read('/test/stop').then(() => 'stop' as const, () => never)
+      const first = await Promise.race([pending, stop])
+      if (first === 'stop') {
+        hasStopped = true
+        // The step beneath runs on after the stop; no one reads what it ends with.
+        pending.catch(() => undefined)
+        return { turnId: e.turnId, index: e.index, answer: 'stopped', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+      }
+      if (first.done) return first.value
+      yield first.value
+      return yield* stream
+    })
+  },
+}
+
+/** What the stopper reads to wait on the person's stop. */
+const STOP_PATH = '/test/stop'
+
+test('a stop that cuts a relay waiting on its verdict keeps the message queued, and the next step sends it', { plugins: [stopper], timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake)
+  fake.waitQueue = [{ status: 'message', messages: ['ping'] }]
+  await awaitCall($, 'a1')
+  const { held, open } = gate()
+  fake.agentCallHold = held
+  const cut = gate()
+  fake.stop = cut.held
+  const relay = step($, 'a1', 1)
+  await until(fake, async () => fake.agentCalls.length === 1, 'the relay')
+  cut.open()
+  expect((await relay).result.answer).toBe('stopped')
+  await until(fake, async () => fake.agentCallCuts === 1, 'the cut')
+  await fake.clock.settle()
+  // A later Yes changes nothing: the cut call is over, and Codex hears of no failure.
+  open()
+  await fake.clock.settle()
+  expect((await agentsOf(fake)).a1?.outbox).toMatchObject([{ text: 'ping' }])
   expect(steersOn(fake, 'th-1')).toEqual([])
+  await step($, 'a1', 2)
+  expect(fake.agentCalls.map(call => call.input.message)).toEqual(['ping', 'ping'])
+  expect((await agentsOf(fake)).a1?.outbox).toEqual([])
+  done(fake)
+})
+
+test('a relay delivered before a stop took hold leaves the queue, so the next step does not send it again', { plugins: [stopper], timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake)
+  fake.waitQueue = [{ status: 'message', messages: ['ping', 'pong'] }]
+  await awaitCall($, 'a1')
+  // 'ping' is delivered; the stop takes hold while 'pong' waits on its verdict.
+  const { held, open } = gate()
+  fake.agentCallHold = held
+  fake.agentCallsUnheld = 1
+  const cut = gate()
+  fake.stop = cut.held
+  const relay = step($, 'a1', 1)
+  await until(fake, async () => fake.agentCalls.length === 2, 'the second relay')
+  expect((await agentsOf(fake)).a1?.outbox).toMatchObject([{ text: 'pong' }])
+  cut.open()
+  expect((await relay).result.answer).toBe('stopped')
+  await until(fake, async () => fake.agentCallCuts === 1, 'the cut')
+  open()
+  await fake.clock.settle()
+  expect((await agentsOf(fake)).a1?.outbox).toMatchObject([{ text: 'pong' }])
+  await step($, 'a1', 2)
+  expect(fake.agentCalls.map(call => call.input.message)).toEqual(['ping', 'pong', 'pong'])
+  expect((await agentsOf(fake)).a1?.outbox).toEqual([])
+  done(fake)
+})
+
+test("a relay's SendMessage meets the plugin's session.send hook while the call runs: a Codex peer reads who wrote", { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await queueToPeer($, fake)
+  const { held, open } = gate()
+  fake.agentCallHold = held
+  const relay = step($, 'a1', 1)
+  await until(fake, async () => fake.agentCalls.length === 1, 'the relay')
+  // The engine's SendMessage tool delivers from a1's loop before the call resolves. A test's own hook
+  // calls nothing on $, so the test raises it.
+  expect(await $.session.send({ to: 'peer_b', text: 'ping', origin: { kind: 'model' }, agentId: 'a1' } as never)).toEqual({ isDelivered: true })
+  open()
+  await relay
+  expect(steersOn(fake, 'th-2')).toEqual(['Message from agent peer_a:\n\nping'])
+  expect(steersOn(fake, 'th-1')).toEqual([])
+  expect((await agentsOf(fake)).a1?.outbox).toEqual([])
+  done(fake)
+})
+
+test('a notice whose steer fails is logged for the user with the reason', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake)
+  fake.waitQueue = [{ status: 'message', messages: ['ping'] }]
+  await awaitCall($, 'a1')
+  fake.agentCallDeny = 'denied'
+  fake.rpcErrors['turn/steer'] = 'bridge unavailable'
+  await step($, 'a1', 1)
+  expect(fake.logs.some(line => line.includes('its message to main was not delivered (denied) failed:') && line.includes('bridge unavailable'))).toBe(true)
   done(fake)
 })
 
@@ -2199,9 +2438,8 @@ test('peers reach a Codex job whose wrapper ended: list_agents shows it and mess
   fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'orphan' }] }]
   expect((await awaitCall($, 'a1')).result).toBe('Codex sent a message for orphan:\n\nping')
   expect(fake.rosters.at(-1)).toBe('- main (the Claude Code session that started the jobs)\n- peer_a (codex:luna, running)\n- orphan (codex:luna, running): Sleep a while')
-  const relay = await step($, 'a1', 1)
-  expect(relay.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
-  expect(inputOf(relay.chunks)).toEqual({ to: 'orphan', summary: 'Codex: ping', message: 'ping' })
+  await step($, 'a1', 1)
+  expect(fake.agentCalls).toEqual([{ tool: 'SendMessage', input: { to: 'orphan', summary: 'Codex: ping', message: 'ping' }, agentId: 'a1' }])
 
   // The delivery steers the orphan's running turn, also when the registry refuses the first
   // read, as the previous relay's does during a reload handover.
@@ -2232,19 +2470,19 @@ test("a wrapper a peer job's message resumed sends main its result before the ha
   fake.waitQueue = [completed('turn-2', 'DONE')]
   expect((await awaitCall($, 'a2')).result).toBe('DONE')
 
-  // Main gets the result from lead itself, then the hand-back goes to the caller as always.
-  const copy = await step($, 'a2', 2)
-  expect(copy.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
-  expect(inputOf(copy.chunks)).toMatchObject({ to: 'main', message: expect.stringContaining("peer_a's message resumed lead") })
-  expect(String(inputOf(copy.chunks).message)).toMatch(/\n\nDONE$/)
-  expect(await finalOf($, 'a2', 3)).toBe('DONE')
+  // Main gets the result from lead itself, as lead's own SendMessage call, then the hand-back goes to the caller as always.
+  expect(await finalOf($, 'a2', 2)).toBe('DONE')
+  const copies = fake.agentCalls.filter(call => call.agentId === 'a2')
+  expect(copies).toMatchObject([{ tool: 'SendMessage', input: { to: 'main', message: expect.stringContaining("peer_a's message resumed lead") } }])
+  expect(String(copies[0]?.input.message)).toMatch(/\n\nDONE$/)
 
   // A resume from main makes main the caller again: no copy.
   expect(await send($, 'lead', 'more')).toEqual({ isDelivered: true })
   expect(await $.agent.spawn(spawnInput('more', { name: 'lead', resume: { agentId: 'a2' } }))).toMatchObject({ agentId: 'a2' })
   fake.waitQueue = [completed('turn-3', 'MORE')]
   expect((await awaitCall($, 'a2')).result).toBe('MORE')
-  expect(await finalOf($, 'a2', 4)).toBe('MORE')
+  expect(await finalOf($, 'a2', 3)).toBe('MORE')
+  expect(fake.agentCalls.filter(call => call.agentId === 'a2')).toHaveLength(1)
   done(fake)
 })
 
@@ -2269,13 +2507,70 @@ test("a refused copy of a peer-resumed wrapper's result is logged for the user, 
   expect(await $.agent.spawn(spawnInput('ping', { name: 'lead', resume: { agentId: 'a2' } }))).toMatchObject({ agentId: 'a2' })
   fake.waitQueue = [completed('turn-2', 'DONE')]
   await awaitCall($, 'a2')
-  const copy = await step($, 'a2', 2)
-  const id = (copy.chunks[0] as { id: string }).id
-  fake.messages.a2 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
+  fake.agentCallDeny = 'denied'
   const rpcs = fake.rpcs.length
-  expect(await finalOf($, 'a2', 3)).toBe('DONE')
+  expect(await finalOf($, 'a2', 2)).toBe('DONE')
   expect(fake.logs).toContain("codex: lead's result to main was not delivered: denied. codex_result lead reads it.")
   expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+  done(fake)
+})
+
+test("a stop that cuts a peer-resumed wrapper's result copy keeps it for the next step, which sends it and then hands back (#18)", { plugins: [stopper], timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'peer_a' })
+  await spawn($, fake, 'sleep 20', { name: 'lead' })
+  push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-2', status: 'interrupted' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'interrupted', 'interrupted')
+  await finalOf($, 'a2', 1)
+  push(fake, note('item/started', { threadId: 'th-2', turnId: 'turn-2', item: { type: 'reasoning' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'running', 'running again')
+  expect(await $.session.send({ to: 'lead', text: 'ping', origin: { kind: 'model' }, agentId: 'a1' } as never)).toEqual({ isDelivered: true })
+  expect(await $.agent.spawn(spawnInput('ping', { name: 'lead', resume: { agentId: 'a2' } }))).toMatchObject({ agentId: 'a2' })
+  fake.waitQueue = [completed('turn-2', 'DONE')]
+  await awaitCall($, 'a2')
+  const { held, open } = gate()
+  fake.agentCallHold = held
+  const cut = gate()
+  fake.stop = cut.held
+  const copy = step($, 'a2', 2)
+  await until(fake, async () => fake.agentCalls.some(call => call.agentId === 'a2'), 'the result copy')
+  cut.open()
+  expect((await copy).result.answer).toBe('stopped')
+  await until(fake, async () => fake.agentCallCuts === 1, 'the cut')
+  await fake.clock.settle()
+  expect((await agentsOf(fake)).a2?.resumedBy).toBe('peer_a')
+  expect(fake.logs.filter(line => line.includes('result to main'))).toEqual([])
+  open()
+  fake.agentCallHold = null
+  // The next step sends the copy again, then hands DONE back, not a "no new turn" report.
+  expect(await finalOf($, 'a2', 3)).toBe('DONE')
+  expect(fake.agentCalls.filter(call => call.agentId === 'a2')).toHaveLength(2)
+  expect((await agentsOf(fake)).a2?.resumedBy).toBeNull()
+  done(fake)
+})
+
+test("a message that starts a new turn while a peer-resumed wrapper's result copy waits keeps the wrapper on that turn (#18)",{ timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'peer_a' })
+  await spawn($, fake, 'sleep 20', { name: 'lead' })
+  push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-2', status: 'interrupted' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'interrupted', 'interrupted')
+  await finalOf($, 'a2', 1)
+  push(fake, note('item/started', { threadId: 'th-2', turnId: 'turn-2', item: { type: 'reasoning' } }))
+  await until(fake, async () => fake.disk.a2?.status === 'running', 'running again')
+  expect(await $.session.send({ to: 'lead', text: 'ping', origin: { kind: 'model' }, agentId: 'a1' } as never)).toEqual({ isDelivered: true })
+  expect(await $.agent.spawn(spawnInput('ping', { name: 'lead', resume: { agentId: 'a2' } }))).toMatchObject({ agentId: 'a2' })
+  fake.waitQueue = [completed('turn-2', 'DONE')]
+  await awaitCall($, 'a2')
+  const { held, open } = gate()
+  fake.agentCallHold = held
+  const copy = step($, 'a2', 2)
+  await until(fake, async () => fake.agentCalls.some(call => call.agentId === 'a2'), 'the result copy')
+  expect(await send($, 'lead', 'one more thing')).toEqual({ isDelivered: true })
+  open()
+  expect((await copy).result.toolUses.map(use => use.name)).toEqual(['mcp__codex__codex_await'])
   done(fake)
 })
 

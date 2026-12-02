@@ -739,23 +739,34 @@ function retryWithContinue($: Engine, agent: CodexAgent): Promise<void> {
  */
 function sendMessage($: Engine, agent: CodexAgent, text: string): Promise<'steered' | 'started'> {
   return onThread(agent.threadId, async () => {
-    // A turn an earlier message on the queue started, unless the record saw it end.
-    const started = startedTurns.get(agent.threadId)
-    const turnId = started !== undefined && started !== agent.lastTurnId ? started : agent.status === 'running' ? agent.currentTurnId : null
-    if (turnId) {
-      try {
-        await ensureLoaded($, agent)
-        await rpc($, 'turn/steer', { threadId: agent.threadId, expectedTurnId: turnId, input: textInput(text) })
-        return 'steered'
-      } catch (error) {
-        // Only Codex's refusal ("no active turn to steer", "expected active turn id ... but found ...") means the turn
-        // ended: start a new one below. After any other error, a timeout above all, Codex may hold the steer already.
-        if (!(error instanceof CodexError) || !/no active turn|expected active turn id/.test(error.message)) throw error
-      }
-    }
+    if (await steerOnQueue($, agent, text)) return 'steered'
     await startTurnOnQueue($, agent, text)
     return 'started'
   })
+}
+
+/**
+ * The job's record as it is now. A hook that awaited another hook's work (a relay's verdict)
+ * can still `read` the record from before it; `update` reads the current one to write it.
+ */
+const currentAgent = async ($: Engine, id: string): Promise<CodexAgent | undefined> => (await update($, agentsAtom, all => all))[id]
+
+/** Steers the thread's running turn from its queue: false when none runs. */
+async function steerOnQueue($: Engine, agent: CodexAgent, text: string): Promise<boolean> {
+  // A turn an earlier message on the queue started, unless the record saw it end.
+  const started = startedTurns.get(agent.threadId)
+  const turnId = started !== undefined && started !== agent.lastTurnId ? started : agent.status === 'running' ? agent.currentTurnId : null
+  if (!turnId) return false
+  try {
+    await ensureLoaded($, agent)
+    await rpc($, 'turn/steer', { threadId: agent.threadId, expectedTurnId: turnId, input: textInput(text) })
+    return true
+  } catch (error) {
+    // Only Codex's refusal ("no active turn to steer", "expected active turn id ... but found ...") means the turn
+    // ended. After any other error, a timeout above all, Codex may hold the steer already.
+    if (!(error instanceof CodexError) || !/no active turn|expected active turn id/.test(error.message)) throw error
+    return false
+  }
 }
 
 /**
@@ -1014,23 +1025,46 @@ async function settleTurn($: Engine, agent: CodexAgent, answer: WaitAnswer): Pro
 }
 
 /**
- * SendMessage calls this module made for a wrapper. Its tool.check hook allows
- * them: no model request made the step, so auto mode's classifier, which
- * judges a model's actions with its request, has no verdict to give.
+ * Sends a Codex message as the wrapper's own SendMessage call (#21): it meets the hooks, permission
+ * rules and auto mode's classifier as a model's call does, where a step the plugin answered itself
+ * got no classifier verdict. Resolves the refusal's reason, or undefined once delivered. `signal` is
+ * the step's: a stop cuts a call that waits on a verdict or a dialog, and the call then resolves a
+ * refusal with `signal.aborted` set, which tells the cut apart.
  */
-const relayCalls = new Set<string>()
+async function relayAsAgent($: Engine, agentId: string, to: string, summary: string, message: string, signal: AbortSignal): Promise<string | undefined> {
+  const sent = await $.agent.call({ tool: 'SendMessage', input: { to, summary, message }, agentId }, { signal }).catch((error: unknown) => ({ deny: errorText(error) }))
+  return sent.deny ?? (sent.isError === true ? (sent.text ?? 'Claude Code refused the SendMessage call') : notSent(sent.result))
+}
 
 /**
- * Per wrapper, the SendMessage relay its last step made. The engine may still refuse it (a host's
- * permission rule outranks the allow above, #21), so the next step reads the call's outcome.
+ * Why SendMessage did not send, from its own result: a session.send hook that kept the message from its
+ * recipient (this plugin's, when Codex did not take it) makes the tool answer `success: false` and the
+ * reason as `message`, with no `isError`. Undefined once it sent.
  */
-const pendingRelays = new Map<string, { id: string; to: string; final?: true }>()
+function notSent(result: unknown): string | undefined {
+  if (typeof result !== 'object' || result === null || !('success' in result) || result.success !== false) return undefined
+  return 'message' in result && typeof result.message === 'string' ? result.message : 'Claude Code did not send the message'
+}
+
+/**
+ * Tells Codex its message to `to` was not delivered, by steering the turn that runs on its thread now,
+ * and starts none: a message that started a turn on a job whose turn ended would run it again, so
+ * once no turn runs, the person is told instead.
+ */
+async function reportRelay($: Engine, agent: CodexAgent, to: string, reason: string | undefined): Promise<void> {
+  if (reason === undefined) return
+  const notice = `Message to ${to} not delivered: ${reason}`
+  const isSteered = await onThread(agent.threadId, async () => steerOnQueue($, (await currentAgent($, agent.id)) ?? agent, notice)).catch(error => {
+    $.ui.log(`codex: telling ${agent.name} its message to ${to} was not delivered (${reason}) failed: ${errorText(error)}`)
+    return true
+  })
+  if (!isSteered) $.ui.log(`codex: ${agent.name}'s message to ${to} was not delivered: ${reason}. Its Codex turn had ended.`)
+}
 
 const toolUseId = () => `toolu_codex_${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`
 
 /** A wrapper step that is one tool call the plugin makes. */
 async function* toolStep(e: { turnId: string; index: number }, name: string, input: Record<string, unknown>, id = toolUseId()): AsyncGenerator<TurnStepChunk, TurnStepResult> {
-  if (name === 'SendMessage') relayCalls.add(id)
   yield { kind: 'tool', index: 0, id, name }
   yield { kind: 'input', index: 0, json: JSON.stringify(input) }
   yield { kind: 'stop', stopReason: 'tool_use', usage: null }
@@ -1655,8 +1689,8 @@ export const register: Register = (on, options) => {
 
   // The codex:* subagent's loop: every model request is answered here and no
   // Claude model runs. While the Codex turn runs, the answer is a codex_await
-  // call; a codex-msg message is passed on as a SendMessage to the agent it
-  // names, or main; once the turn ended, the answer is the Codex final message, verbatim.
+  // call; a codex-msg message is passed on as the wrapper's own SendMessage call
+  // ($.agent.call) to the agent it names, or main; once the turn ended, the answer is the Codex final message, verbatim.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined || foreignAgents.has(e.agentId)) return yield* next(e)
     let agent = (await read($, agentsAtom))[e.agentId]
@@ -1668,28 +1702,11 @@ export const register: Register = (on, options) => {
     if (!isBridgeReady()) return yield* toolStep(e, AWAIT_TOOL, {})
     await reconcileAgents($)
     agent = (await read($, agentsAtom))[e.agentId]
-    const relay = pendingRelays.get(e.agentId)
-    pendingRelays.delete(e.agentId)
-    if (relay && agent) {
-      const messages = await $.session.messages({ agentId: e.agentId })
-      // A Workflow transcript may be unreadable: the relay's outcome is then unknown.
-      const use = Array.isArray(messages) ? messages.flatMap(message => message.toolUses).find(call => call.tool_use_id === relay.id) : undefined
-      if (use?.isError === true) {
-        const reason = use.text ?? 'Claude Code refused the SendMessage call'
-        // The job's turn ended: telling Codex would start a new turn, so the person is told instead.
-        if (relay.final) $.ui.log(`codex: ${agent.name}'s result to main was not delivered: ${reason}. codex_result ${agent.name} reads it.`)
-        else {
-          await sendMessage($, agent, `Message to ${relay.to} not delivered: ${reason}`).catch(error =>
-            $.ui.log(`codex: telling ${agent?.name} its message to ${relay.to} was not delivered failed: ${errorText(error)}`),
-          )
-          agent = (await read($, agentsAtom))[e.agentId]
-        }
-      }
-    }
     while (agent && agent.outbox.length > 0) {
-      // A codex-msg message goes out as this agent's own SendMessage, verbatim.
-      const { text, to = 'main' } = outboxItem(agent.outbox[0] as OutboxItem | string)
-      agent = (await patchAgent($, agent.id, current => ({ outbox: current.outbox.slice(1) }))) ?? agent
+      // A codex-msg message goes out as this agent's own SendMessage, verbatim. It leaves the outbox
+      // once it has an outcome: a step that fails before then sends it on the next.
+      const item = agent.outbox[0] as OutboxItem | string
+      const { text, to = 'main' } = outboxItem(item)
       const listed = (await $.agent.list()).find(info => info.id === to || info.name === to)
       const jobs = await read($, agentsAtom)
       const target = (listed ? jobs[listed.id] : undefined) ?? sessionJob(jobs, await $.session.id(), to)
@@ -1697,27 +1714,30 @@ export const register: Register = (on, options) => {
       const refusal = to !== 'main' && target?.stoppedAt ? `${to} was stopped by the user`
         : to === 'main' || listed || (await isReachableJob($, to)) ? null
         : 'no agent of this session has that name. list_agents shows the agents you can message.'
-      if (refusal === null) {
-        const id = toolUseId()
-        pendingRelays.set(e.agentId, { id, to })
-        return yield* toolStep(e, 'SendMessage', { to, summary: messageSummary(text), message: text }, id)
-      }
-      // The engine would refuse it after the call: Codex hears the reason now instead.
-      await sendMessage($, agent, `Message to ${to} not delivered: ${refusal}`).catch(error =>
-        $.ui.log(`codex: telling ${agent?.name} its message to ${to} was not delivered failed: ${errorText(error)}`),
-      )
-      agent = (await read($, agentsAtom))[e.agentId]
+      const reason = refusal ?? (await relayAsAgent($, e.agentId, to, messageSummary(text), text, next.signal))
+      // A stop that cut the relay before delivery keeps the message queued for the step after a resume.
+      // One delivered before the stop took hold leaves the queue, so a resume does not send it again.
+      if (reason !== undefined && next.signal.aborted) return yield* toolStep(e, AWAIT_TOOL, {})
+      // The head is still `item`: only this loop removes entries, and queueMessages only appends.
+      agent = (await patchAgent($, agent.id, current => ({ outbox: current.outbox.slice(1) }))) ?? agent
+      await reportRelay($, agent, to, reason)
+      if (next.signal.aborted) return yield* toolStep(e, AWAIT_TOOL, {})
     }
     if (agent && !isLive(agent)) {
       // A peer job's message resumed this wrapper: its hand-back and task notification go to that job's
       // wrapper, which never reads them (#18), so main gets the result first, as this agent's message.
       if (agent.resumedBy && !isHandedBack(agent)) {
         const peer = agent.resumedBy
-        await patchAgent($, agent.id, () => ({ resumedBy: null }))
         const message = `${agent.name}'s Codex turn ended. ${peer}'s message resumed ${agent.name}, so Claude Code hands its result and task notification to ${peer}, not to you. Its result:\n\n${wrapperAnswer(agent)}`
-        const id = toolUseId()
-        pendingRelays.set(e.agentId, { id, to: 'main', final: true })
-        return yield* toolStep(e, 'SendMessage', { to: 'main', summary: `${agent.name} finished`, message }, id)
+        const reason = await relayAsAgent($, e.agentId, 'main', `${agent.name} finished`, message, next.signal)
+        // A stop that cut the copy keeps resumedBy, so the step after a resume sends it; this one hands nothing back.
+        if (reason !== undefined && next.signal.aborted) return yield* toolStep(e, AWAIT_TOOL, {})
+        await patchAgent($, agent.id, () => ({ resumedBy: null }))
+        if (reason !== undefined) $.ui.log(`codex: ${agent.name}'s result to main was not delivered: ${reason}. codex_result ${agent.name} reads it.`)
+        // A message to this job may have started a new turn, or Codex queued one, while the copy waited.
+        // After a stop, the result is not marked handed back: the step after a resume hands it.
+        agent = await currentAgent($, e.agentId)
+        if (!agent || isLive(agent) || agent.outbox.length > 0 || next.signal.aborted) return yield* toolStep(e, AWAIT_TOOL, {})
       }
       const tools = await $.tool.list()
       if (structuredRequired.has(e.agentId) || tools.some(tool => tool.name === 'StructuredOutput')) return yield* structuredStep($, e, wrapperAnswer(agent))
@@ -1814,13 +1834,6 @@ export const register: Register = (on, options) => {
     return delivered
   }).catch(($, e, next) => (next.called ? next(e) : { isDelivered: false as const, reason: `codex: the message did not reach Codex (its hook failed: ${failureText(next.error)})` }))
 
-  // The wrapper's SendMessage relays of Codex messages: the plugin made the call, so it allows it.
-  // (SubagentHandback is left to the engine: only auto mode's classifier may allow it.)
-  on('tool.check', { tool: 'SendMessage' }, async ($, e, next) => {
-    if (e.tool_use_id === undefined || !relayCalls.delete(e.tool_use_id)) return next(e)
-    return { decision: 'allow' as const, reason: "codex: relays a Codex job's message, verbatim" }
-  })
-
   // TaskStop, or the task list's stop, kills the subagent mid codex_await: its
   // turn ends aborted, and the job under it is stopped (stopJob).
   on('turn.complete', async ($, e, next) => {
@@ -1828,7 +1841,6 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) {
       structuredRequired.delete(e.agentId)
       structuredTurns.delete(e.agentId)
-      pendingRelays.delete(e.agentId)
       agentEndedAt.set(e.agentId, await $.clock.now())
     }
     if (e.agentId === undefined || e.reason !== 'aborted' || foreignAgents.has(e.agentId)) return done

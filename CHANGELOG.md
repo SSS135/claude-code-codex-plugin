@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Fixed:
+
+- A Codex job's message to `main` or a peer no longer needs `allowModsToOverrideDenyRules` under a managed `cc-plugin-sec-default` in auto mode (#21). The wrapper sent each relay as a `SendMessage` step no model request produced, so auto mode's classifier gave no verdict, and sec-default dropped the plugin's `tool.check` allow. The relay is now the wrapper's own call through `$.agent.call`, which the classifier judges with the agent's conversation (and may still refuse, as may a permission rule); the `tool.check` hook is gone.
+- A refused relay is reported in the same step, without reading the transcript: to the Codex turn running on the job's thread, and once none runs, in a line for the user, so a late refusal no longer starts a new turn on a finished job.
+- A message stays queued until its relay has an outcome, so a step that fails first no longer loses it.
+
 ## 1.0.18
 
 Fixed:
