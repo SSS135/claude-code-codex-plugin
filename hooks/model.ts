@@ -873,6 +873,20 @@ export function teammateAnswer(report: string, name: string): string {
   return head + note(head.length)
 }
 
+/** Claude Code's note at the end of a teammate's cut result: its advice to ask the agent with SendMessage. */
+const CUT_NOTE = /\[result truncated \u2014 ask the agent for the rest via [^\]\n"\\]*\]/
+
+/**
+ * A Codex teammate's idle notification that Claude Code cut after all (its limits changed since
+ * IDLE_NOTIFICATION_LIMITS), its note pointing to codex_result instead; undefined when it has no such note.
+ * The new note is about as long as the old, so the notification does not grow past its frame.
+ */
+export function repointCutReport(text: string, name: string): string | undefined {
+  // A name JSON would escape could break the notification's JSON: such a name keeps the engine's note.
+  if (!CUT_NOTE.test(text) || !/^[\w.@-]+$/.test(name)) return undefined
+  return text.replace(CUT_NOTE, `[result truncated \u2014 codex_result ${name} reads the whole report]`)
+}
+
 /** What handedBackTurnId records for the ended turn whose result the wrapper hands back. */
 export const handBackKey = (agent: CodexAgent): string => agent.lastTurnId ?? ''
 

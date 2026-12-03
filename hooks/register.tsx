@@ -38,6 +38,7 @@ import {
   parseHeader,
   parseProjectConfig,
   permissionsFor,
+  repointCutReport,
   PROJECT_CONFIG,
   type BridgeEvent,
   bridgeStopReason,
@@ -91,6 +92,7 @@ import {
   type Settings,
   sorted,
   STILL_RUNNING,
+  IDLE_NOTIFICATION_LIMITS,
   teammateAnswer,
   textInput,
   threadResumeParams,
@@ -1091,6 +1093,9 @@ async function isHandbackRefused($: Engine, agentId: string, turnId: string): Pr
 }
 
 /** Per wrapper, the report its last SubagentHandback call carried: where the engine refuses that call, the same text follows as the final answer. */
+/** Whether the debug log already says Claude Code cut a Codex teammate's report: once per process. */
+let isCutReported = false
+
 const handBackTexts = new Map<string, { turnId: string; text: string }>()
 
 const structuredTurns = new Map<string, { turnId: string; repairs: number; callId?: string; error?: string }>()
@@ -1805,6 +1810,25 @@ export const register: Register = (on, options) => {
     $.ui.log(`codex: ${e.agentId}'s step failed (${failureText(next.error)}); it calls codex_await again`, { to: 'debug' })
     return yield* toolStep(e, AWAIT_TOOL, {})
   })
+
+  // A Codex teammate's report that Claude Code cut after all, though the wrapper kept it within
+  // IDLE_NOTIFICATION_LIMITS: this Claude Code's limits changed. Its note points to codex_result rather
+  // than to a SendMessage that waits for the agent's next turn, and the drift goes to the debug log only.
+  on('session.receive', async ($, e, next) => {
+    if (!('teammate' in e.origin) || !e.text.includes('[result truncated')) return next(e)
+    const teammate = e.origin.teammate
+    const jobs = await read($, agentsAtom)
+    const listed = (await $.agent.list().catch(() => [])).find(info => info.name === teammate || info.teammateId?.startsWith(`${teammate}@`))
+    const job = (listed ? jobs[listed.id] : undefined) ?? sessionJob(jobs, await $.session.id(), teammate)
+    const text = job ? repointCutReport(e.text, job.name) : undefined
+    if (!job || text === undefined) return next(e)
+    if (!isCutReported) {
+      isCutReported = true
+      const { result, frame } = IDLE_NOTIFICATION_LIMITS
+      $.ui.log(`codex: Claude Code cut ${job.name}'s report in its idle notification, though the wrapper kept it within ${result} characters and a ${frame}-character frame: this Claude Code's teammate limits have likely changed. Update IDLE_NOTIFICATION_LIMITS in hooks/model.ts (tests/limits.test.mjs reads them from the binary).`, { to: 'debug' })
+    }
+    return next({ ...e, text })
+  }).catch((_$, e, next) => next(e))
 
   // SendMessage to a codex:* agent goes to Codex first: a steer while its turn
   // runs, a new turn on the thread once it ended (the delivery then resumes the

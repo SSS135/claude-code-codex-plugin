@@ -66,6 +66,8 @@ type Fake = {
   shown: string[]
   /** Every ui.log line but debug ones. */
   logs: string[]
+  /** The debug ui.log lines. */
+  debugLogs: string[]
   /** What model/list answers: [id, efforts, service tier ids (absent: no serviceTiers field, as an older CLI)], in any order. */
   models: [string, string[], string[]?][]
   clock: MockClock
@@ -153,6 +155,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     targets: [],
     shown: [],
     logs: [],
+    debugLogs: [],
     models: [
       ['gpt-6-luna', EFFORTS, ['priority']],
       ['gpt-6.1-sol', [...EFFORTS, 'ultra'], ['priority', 'ultrafast']],
@@ -203,6 +206,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   // headless decider does not deny it before the tool.call hook below answers as the person.
   on('tool.check', { tool: 'AskUserQuestion' }, () => ({ decision: 'allow' as const, reason: 'the person answers below' }))
   on('tool.check', () => ({ decision: 'ask' as const, reason: 'beneath' }))
+  on('session.receive', (_$, e) => ({ text: e.text }))
   on('session.send', (_$, e) => {
     fake.delivered.push({ to: e.to, text: e.text })
     return { isDelivered: true as const }
@@ -254,6 +258,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('ui.log', (_$, e) => {
     if (e.to === 'transcript') fake.shown.push(e.text)
     if (e.to !== 'debug') fake.logs.push(e.text)
+    else fake.debugLogs.push(e.text)
     return { value: undefined }
   })
   on('ui.toast', (_$, e) => {
@@ -765,6 +770,27 @@ test('a resumed teammate that ran no new Codex turn says so rather than send the
   const again = await step($, 'a1', 0, 't-a1-resumed')
   expect(again.result.answer).toContain('No new Codex turn ran')
   expect(again.result.toolUses).toEqual([])
+  done(fake)
+})
+
+test("a Codex teammate's report that Claude Code cut after all points to codex_result, with one debug line and nothing shown", { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = await endedWrapper($, on, 'the report', { teammate: true })
+  const name = (await agentsOf(fake)).a1?.name as string
+  const idle = (cut: string) => JSON.stringify({ type: 'idle_notification', from: name, timestamp: 't', idleReason: 'available', result: `${cut}\n[result truncated — ask the agent for the rest via SendMessage]` })
+  const origin = { kind: 'peer' as const, teammate: name, isVerified: true }
+  const first = await $.session.receive({ origin, text: idle('findings 1-5') })
+  expect(first).toEqual({ text: idle('findings 1-5').replace('ask the agent for the rest via SendMessage', `codex_result ${name} reads the whole report`) })
+  // Still a parseable idle notification, as Claude Code reads it.
+  expect(JSON.parse((first as { text: string }).text).result).toContain(`codex_result ${name} reads the whole report]`)
+  await $.session.receive({ origin, text: idle('again') })
+  expect(fake.debugLogs.filter(line => line.includes('teammate limits have likely changed'))).toHaveLength(1)
+  expect(fake.logs.some(line => line.includes('teammate limits'))).toBe(false)
+  expect(fake.shown).toEqual([])
+
+  // Another teammate's cut report, and a Codex teammate's whole one, pass unchanged.
+  const other = { kind: 'peer' as const, teammate: 'researcher', isVerified: true }
+  expect(await $.session.receive({ origin: other, text: idle('x') })).toEqual({ text: idle('x') })
+  expect(await $.session.receive({ origin, text: 'the report' })).toEqual({ text: 'the report' })
   done(fake)
 })
 
