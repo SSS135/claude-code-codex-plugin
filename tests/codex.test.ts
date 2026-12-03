@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock, Plugin } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, parseProjectConfig, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, parseProjectConfig, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, IDLE_NOTIFICATION_LIMITS, teammateAnswer, TEAMMATE_REPORT_JSON_LIMIT, TEAMMATE_REPORT_LIMIT, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -35,7 +35,7 @@ type Fake = {
   /** Makes the engine's spawn throw this. */
   spawnError: string | null
   /** What the engine's agent list answers. */
-  agentList: { id: string; type: string; name?: string }[]
+  agentList: { id: string; type: string; name?: string; teammateId?: string }[]
   /** The agent lists the plugin sent the bridge (/roster), in order. */
   rosters: string[]
   /** SendMessage deliveries that reached the engine beneath the plugin. */
@@ -434,8 +434,8 @@ async function spawn($: Engine, fake: Fake, prompt = 'sleep 20', extra: Record<s
 }
 
 /** One model request of a loop: the chunks it yielded and its result. */
-async function step($: Engine, agentId: string, index = 0): Promise<{ chunks: TurnStepChunk[]; result: TurnStepResult }> {
-  const stream = $.turn.step({ turnId: `t-${agentId}`, index, model: 'claude-haiku-4-5', messageCount: 1, agentId })
+async function step($: Engine, agentId: string, index = 0, turnId = `t-${agentId}`): Promise<{ chunks: TurnStepChunk[]; result: TurnStepResult }> {
+  const stream = $.turn.step({ turnId, index, model: 'claude-haiku-4-5', messageCount: 1, agentId })
   const chunks: TurnStepChunk[] = []
   for (;;) {
     const next = await stream.next()
@@ -689,6 +689,112 @@ test('the wrapper loop: codex_await while Codex runs, then the Codex final messa
   expect(foreign.result.answer).toBe('from Claude')
   expect(fake.modelSteps).toBe(1)
   done(fake)
+})
+
+/** A report of `lines` lines, long enough to pass the teammate limit from about 90 lines. */
+const longReport = (lines: number, line = (i: number) => `- finding ${i}: something at file.ts:${i}`) => Array.from({ length: lines }, (_, i) => line(i)).join('\n')
+const shownHead = (text: string) => text.slice(0, text.indexOf('\n\n[First '))
+/** What Claude Code's idle notification keeps whole: within its result cap, and its JSON within the frame. */
+const fitsIdle = (text: string) => text.length <= TEAMMATE_REPORT_LIMIT && JSON.stringify(text).length - 2 <= TEAMMATE_REPORT_JSON_LIMIT
+
+/** Spawns a1, makes it a teammate when asked, and ends its Codex turn with `final`. */
+async function endedWrapper($: Engine, on: On, final: string, { teammate }: { teammate: boolean }) {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake)
+  const listed = fake.agentList.find(agent => agent.id === 'a1')
+  if (teammate && listed) listed.teammateId = 'review@team'
+  await step($, 'a1')
+  fake.waitQueue = [completed('turn-1', final)]
+  await awaitCall($, 'a1')
+  return fake
+}
+
+test('a teammate wrapper ends with its final text at once: a long report as its first lines and where the rest is', { timeoutMs: 20_000 }, async ($, on) => {
+  const final = longReport(200)
+  const fake = await endedWrapper($, on, final, { teammate: true })
+  const last = await step($, 'a1', 1)
+  // No SubagentHandback attempt: teammates are never offered it, and the attempt cost a step.
+  expect(last.chunks.some(chunk => chunk.kind === 'tool')).toBe(false)
+  expect(last.result).toMatchObject({ toolUses: [], stopReason: 'end_turn' })
+  const text = last.result.answer
+  expect(fitsIdle(text)).toBe(true)
+  const head = shownHead(text)
+  expect(head.length).toBeGreaterThan(TEAMMATE_REPORT_LIMIT / 2)
+  expect(final.startsWith(`${head}\n`)).toBe(true)
+  expect(text).toContain(`codex_result ${(await agentsOf(fake)).a1?.name} reads the whole report`)
+  expect(fake.modelSteps).toBe(0)
+  done(fake)
+})
+
+test('a teammate wrapper sends a report that fits whole and verbatim', { timeoutMs: 20_000 }, async ($, on) => {
+  const final = 'Line one\n\n  exact *markdown*, kept as is\n'
+  const fake = await endedWrapper($, on, final, { teammate: true })
+  const last = await step($, 'a1', 1)
+  expect(last.result).toMatchObject({ answer: final, toolUses: [], stopReason: 'end_turn' })
+  done(fake)
+})
+
+test('a subagent that is not a teammate still hands back a long report whole, by SubagentHandback or final text', { timeoutMs: 20_000 }, async ($, on) => {
+  const final = longReport(400)
+  const fake = await endedWrapper($, on, final, { teammate: false })
+  const handBack = await step($, 'a1', 1)
+  expect(handBack.result).toMatchObject({ toolUses: [{ name: 'SubagentHandback', input: { message: final } }], stopReason: 'tool_use' })
+  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, isError: true }] }]
+  const plain = await step($, 'a1', 2)
+  expect(plain.result).toMatchObject({ answer: final, toolUses: [], stopReason: 'end_turn' })
+  done(fake)
+})
+
+test('a teammate whose roster read failed once still sends its report, not "no new turn"', { timeoutMs: 20_000 }, async ($, on) => {
+  const final = 'the report'
+  const fake = await endedWrapper($, on, final, { teammate: true })
+  // The step's second agent list (the teammate check) fails: the wrapper tries a hand-back, which is refused.
+  fake.listFailsAt = 2
+  const tried = await step($, 'a1', 1)
+  expect(tried.result).toMatchObject({ toolUses: [{ name: 'SubagentHandback', input: { message: final } }] })
+  fake.messages.a1 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, isError: true }] }]
+  const recovered = await step($, 'a1', 2)
+  expect(recovered.result).toMatchObject({ answer: final, toolUses: [], stopReason: 'end_turn' })
+  done(fake)
+})
+
+test('a resumed teammate that ran no new Codex turn says so rather than send the last report again', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = await endedWrapper($, on, 'the report', { teammate: true })
+  expect((await step($, 'a1', 1)).result.answer).toBe('the report')
+  const again = await step($, 'a1', 0, 't-a1-resumed')
+  expect(again.result.answer).toContain('No new Codex turn ran')
+  expect(again.result.toolUses).toEqual([])
+  done(fake)
+})
+
+test('teammateAnswer: whole when it fits, else a line-ended head under the result cap and the JSON frame, with the pointer', () => {
+  expect(IDLE_NOTIFICATION_LIMITS).toEqual({ result: 4_000, frame: 6_608 })
+  expect(teammateAnswer('short', 'x')).toBe('short')
+  const exact = 'a'.repeat(TEAMMATE_REPORT_LIMIT)
+  expect(teammateAnswer(exact, 'x')).toBe(exact)
+  const cases = {
+    lines: longReport(900, i => `line ${i}`),
+    // Quotes and backslashes double in JSON: the frame, not the result cap, bounds these.
+    escapes: longReport(300, i => `"path\\to\\file${i}" \\ "quoted"`),
+    oneLine: 'word '.repeat(2_000),
+    controls: '\u0001'.repeat(5_000),
+    // Either parity of surrogate pairs against the cut.
+    emoji: '\u{1F600}'.repeat(TEAMMATE_REPORT_LIMIT),
+    emojiShifted: `a${'\u{1F600}'.repeat(TEAMMATE_REPORT_LIMIT)}`,
+  }
+  for (const [label, report] of Object.entries(cases)) {
+    const cut = teammateAnswer(report, 'review-73-certmirror')
+    const head = shownHead(cut)
+    expect({ label, fits: fitsIdle(cut) }).toEqual({ label, fits: true })
+    expect({ label, prefix: report.startsWith(head) }).toEqual({ label, prefix: true })
+    expect({ label, shown: head.length > 0 }).toEqual({ label, shown: true })
+    expect({ label, loneSurrogate: /[\uD800-\uDBFF]$/.test(head) }).toEqual({ label, loneSurrogate: false })
+    expect(cut).toContain(`[First ${head.length} of ${report.length} characters`)
+    expect(cut.endsWith('codex_result review-73-certmirror reads the whole report until its next turn ends.]')).toBe(true)
+  }
+  // Ends on a line break when one is near.
+  expect(cases.lines.startsWith(`${shownHead(teammateAnswer(cases.lines, 'x'))}\n`)).toBe(true)
 })
 
 test('an unreadable Workflow transcript permits one hand-back attempt then final text', { timeoutMs: 20_000 }, async ($, on) => {

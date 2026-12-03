@@ -829,6 +829,50 @@ export function wrapperAnswer(agent: CodexAgent): string {
   return agent.lastMessage || '(Codex finished without a final message.)'
 }
 
+/**
+ * Claude Code's limits on a teammate's idle notification, as its build (2.1.335) sets them; tests/limits.test.ts
+ * reads them from the installed binary so a release that changes one fails the tests.
+ * `result`: the teammate's final text, trimmed, is cut to this many characters and "[result truncated — ask
+ * the agent for the rest via SendMessage]" appended. `frame`: a notification whose JSON passes this many
+ * characters has its longest field halved until it fits, its result losing its end.
+ */
+export const IDLE_NOTIFICATION_LIMITS = { result: 4_000, frame: 6_608 } as const
+
+/**
+ * What a teammate wrapper sends whole: under the result cap with room for the trim, and with its JSON (quotes,
+ * backslashes and control characters escaped) under the frame with room for the notification's other fields
+ * (sender, time, a summary of at most 416 characters, keys: under 1,000 together).
+ */
+export const TEAMMATE_REPORT_LIMIT = IDLE_NOTIFICATION_LIMITS.result - 100
+export const TEAMMATE_REPORT_JSON_LIMIT = IDLE_NOTIFICATION_LIMITS.frame - 1_000
+
+/** The length of a text as JSON escapes it, without its quotes. */
+const jsonLength = (text: string): number => JSON.stringify(text).length - 2
+
+const fitsIdleNotification = (text: string): boolean =>
+  text.length <= TEAMMATE_REPORT_LIMIT && jsonLength(text) <= TEAMMATE_REPORT_JSON_LIMIT
+
+/** A teammate wrapper's final text: the report whole when it fits the idle notification, else its first lines and where the rest is. */
+export function teammateAnswer(report: string, name: string): string {
+  if (fitsIdleNotification(report)) return report
+  const note = (shown: number) =>
+    `\n\n[First ${shown} of ${report.length} characters: Claude Code cuts a teammate's longer report. codex_result ${name} reads the whole report until its next turn ends.]`
+  // The note at its longest; a name too long to leave room shows no report at all.
+  const noteLength = Math.max(note(report.length).length, jsonLength(note(report.length)))
+  let room = Math.max(0, Math.min(TEAMMATE_REPORT_LIMIT, TEAMMATE_REPORT_JSON_LIMIT) - noteLength)
+  let head = report.slice(0, room)
+  while (head.length > 0 && jsonLength(head) + noteLength > TEAMMATE_REPORT_JSON_LIMIT) {
+    room = Math.floor(room * 0.9)
+    head = head.slice(0, room)
+  }
+  // End on a line break when one is near, and never on half a surrogate pair.
+  const lineEnd = head.lastIndexOf('\n')
+  if (lineEnd > room / 2) head = head.slice(0, lineEnd)
+  if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1)
+  head = head.trimEnd()
+  return head + note(head.length)
+}
+
 /** What handedBackTurnId records for the ended turn whose result the wrapper hands back. */
 export const handBackKey = (agent: CodexAgent): string => agent.lastTurnId ?? ''
 

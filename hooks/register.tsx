@@ -91,6 +91,7 @@ import {
   type Settings,
   sorted,
   STILL_RUNNING,
+  teammateAnswer,
   textInput,
   threadResumeParams,
   TOOL_SPECS,
@@ -1752,6 +1753,17 @@ export const register: Register = (on, options) => {
       }
       const tools = await $.tool.list()
       if (structuredRequired.has(e.agentId) || tools.some(tool => tool.name === 'StructuredOutput')) return yield* structuredStep($, e, wrapperAnswer(agent))
+      // A teammate reports through its idle notification, never SubagentHandback: no hand-back attempt, one
+      // step fewer. That notification cuts a long text, so a long report ends with where the rest is.
+      const listed = (await $.agent.list().catch(() => [])).find(info => info.id === e.agentId)
+      if (listed?.teammateId !== undefined) {
+        // A step whose agent list failed tried a hand-back this turn: its report is still the one to send.
+        const handBack = handBackTexts.get(e.agentId)
+        const report = handBack?.turnId === e.turnId ? handBack.text : isHandedBack(agent) ? noNewTurn(agent) : wrapperAnswer(agent)
+        const key = handBackKey(agent)
+        await patchAgent($, agent.id, () => ({ handedBackTurnId: key }))
+        return yield* textStep(e, teammateAnswer(report, agent.name))
+      }
       // $.tool.list() is the session's tool pool, never this agent's: it lacks SubagentHandback even where
       // the engine requires it (auto mode), so only a failed call tells that the engine does not offer it.
       const isRefused = await isHandbackRefused($, e.agentId, e.turnId)
