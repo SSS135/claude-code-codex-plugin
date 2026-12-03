@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Fixed:
+
+- The bridge daemon exits with status 0 on an orderly shutdown, even if the Codex app-server exits in response to a signal.
+
 ## 1.0.19
 
 Breaking:
