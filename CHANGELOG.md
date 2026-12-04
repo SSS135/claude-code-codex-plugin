@@ -5,6 +5,7 @@
 Fixed:
 
 - The bridge daemon exits with status 0 on an orderly shutdown, even if the Codex app-server exits in response to a signal.
+- Prompt headers such as `sandbox: read-only` are honored when pasted with Windows (CRLF) line endings.
 
 ## 1.0.19
 

@@ -559,6 +559,13 @@ test('parseHeader reads only the leading key lines and keeps the rest as given',
   expect(() => parseHeader('sandbox: a\nsandbox: b\nx')).toThrow('twice')
 })
 
+test('parseHeader accepts CRLF and mixed line endings without changing the body', () => {
+  expect(parseHeader('effort: low\r\nsandbox: read-only\r\n\r\n  body\r\nnext')).toEqual({ effort: 'low', sandbox: 'read-only', body: '  body\r\nnext' })
+  const body = '  indented body\r\n\r\nnext\n\tlast\r\n'
+  expect(parseHeader(`approvals: never\nsandbox: read-only\r\n \t\r\n\n${body}`)).toEqual({ approvals: 'never', sandbox: 'read-only', body })
+  expect(parseHeader(body)).toEqual({ body })
+})
+
 test('the wrapper loop: codex_await while Codex runs, then the Codex final message verbatim, with no Claude model', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
