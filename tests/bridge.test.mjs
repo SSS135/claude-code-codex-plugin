@@ -27,7 +27,7 @@ const send = message => process.stdout.write(JSON.stringify(message) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line)
   if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({ method: message.method, params: message.params }) + '\\n')
-  if (message.method === 'test/exit') process.exit(0)
+  if (message.method === 'test/exit') process.exit(message.params?.code ?? 0)
   if (message.method === 'test/emit') message.params.messages.forEach(send)
   if (message.id !== undefined) send({ id: message.id, result: {} })
 }).on('close', () => process.exit(0))
@@ -124,9 +124,10 @@ test('the processes codex started end with the daemon, and with codex when it ex
       const child = Number(fs.readFileSync(pidFile, 'utf8'))
       assert.ok(isAlive(child), end)
       const exited = new Promise(resolve => daemon.on('exit', resolve))
-      if (end === 'codex exits') await call(address, 'POST', '/rpc', { method: 'test/exit', timeoutMs: 1000 })
+      const code = end === 'codex exits' ? 23 : 0
+      if (end === 'codex exits') await call(address, 'POST', '/rpc', { method: 'test/exit', params: { code }, timeoutMs: 1000 })
       else daemon.kill('SIGTERM')
-      await exited
+      assert.equal(await exited, code, end)
       for (let i = 0; i < 30 && isAlive(child); i += 1) await new Promise(resolve => setTimeout(resolve, 100))
       assert.equal(isAlive(child), false, end)
     } finally {

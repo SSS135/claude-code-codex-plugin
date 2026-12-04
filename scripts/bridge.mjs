@@ -467,7 +467,10 @@ async function daemon(codexPath, dir) {
     } catch {}
   }
 
+  let shuttingDown = false
   const shutdown = async (code, reason) => {
+    if (shuttingDown) return
+    shuttingDown = true
     log(`shutting down: ${reason}; ${active.size} turn(s) running`)
     const stopping = stopCodex(codex)
     cleanup()
@@ -504,6 +507,8 @@ async function daemon(codexPath, dir) {
     }
     if (subscriber) subscriber.end()
     cleanup()
+    if (shuttingDown) return
+    shuttingDown = true
     // Its MCP servers may outlive it: end what is left of its process group.
     await stopCodex(codex)
     setTimeout(() => process.exit(code ?? 1), 100)
