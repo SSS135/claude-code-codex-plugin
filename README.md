@@ -55,8 +55,9 @@ Optional lines at the very top of the prompt, one `key: value` each, set how Cod
 | `effort:` | low, medium, high, xhigh, max, ultra (luna does not take ultra) | the model's own (luna max, the others high), unless `defaultEffort` or the project sets one |
 | `sandbox:` | read-only, workspace-write, full-access | `defaultSandbox` |
 | `approvals:` | auto, ask, never, yolo | `defaultApprovals` |
+| `tier:` | `default` (standard speed) on every model, or a service tier the model lists in Codex's `model/list`: `priority` (fast mode, uses quota faster) on every model, `ultrafast` also on the newest Sol (Codex CLI 0.172.0) | the project's, else none: Codex's own config decides |
 
-An effort the model does not take, an unknown sandbox or approvals value, a key given twice, or a prompt with nothing after its header refuses the Agent call before any agent starts. `approvals: yolo` means no sandbox and no approvals; Claude is told to use it only when you asked for it explicitly in the request.
+An effort or service tier the model does not take (Codex itself would drop an unknown tier, or downgrade one the model lacks, silently), an unknown sandbox or approvals value, a key given twice, or a prompt with nothing after its header refuses the Agent call before any agent starts. `approvals: yolo` means no sandbox and no approvals; Claude is told to use it only when you asked for it explicitly in the request. A `tier` is sent as `serviceTier` on `thread/start` and on every `thread/resume`, so every turn of the job, `SendMessage` and capacity-retry ones included, runs on it; `codex_list` and `codex_result` show it after `approvals`.
 
 ### Messages from Codex
 
@@ -137,10 +138,10 @@ Both path defaults are macOS paths (Apple Silicon with Homebrew). Elsewhere, eit
 A project can set its own defaults in `.claude/codex.json`. The plugin uses the nearest one found walking up to the project root:
 
 ```json
-{ "effort": "medium", "sandbox": "workspace-write", "approvals": "ask" }
+{ "effort": "medium", "sandbox": "workspace-write", "approvals": "ask", "tier": "priority" }
 ```
 
-When a setting comes from several places, the prompt's header lines beat the project's `.claude/codex.json`, which beats `userConfig`, which beats the built-in defaults. For effort, the built-in default is per model (luna max, the others high); an `effort` in `.claude/codex.json`, or a `defaultEffort` other than `per-model`, replaces it for every model. The model family comes from the agent type, which runs its newest listed model: `codex:luna` uses Luna (fast, cheap), `codex:sol` uses Sol (the default for normal work), `codex:astra` uses Astra, and `codex:terra` uses Terra.
+When a setting comes from several places, the prompt's header lines beat the project's `.claude/codex.json`, which beats `userConfig`, which beats the built-in defaults. For effort, the built-in default is per model (luna max, the others high); an `effort` in `.claude/codex.json`, or a `defaultEffort` other than `per-model`, replaces it for every model. `tier` has no `userConfig` option: without a header line or a project `tier`, the plugin sends none. A project `tier` applies to every agent type, so one a model lacks refuses its spawns unless a header line names another, such as `tier: default`. The model family comes from the agent type, which runs its newest listed model: `codex:luna` uses Luna (fast, cheap), `codex:sol` uses Sol (the default for normal work), `codex:astra` uses Astra, and `codex:terra` uses Terra.
 
 ## Approval modes
 

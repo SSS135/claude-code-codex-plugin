@@ -70,6 +70,7 @@ import {
   itemStarted,
   LineBuffer,
   modelEffortError,
+  modelTierError,
   nodeOptionPreloads,
   oldBuildNotice,
   withoutPreloads,
@@ -79,6 +80,7 @@ import {
   modelFor,
   resultText,
   sandboxMode,
+  serviceTierParams,
   approvalParams,
   sanitize,
   snapshotChanged,
@@ -160,7 +162,8 @@ const stopInterrupts = new Set<string>()
 let nodeBinary = 'node'
 /** Subagents seen at turn.step that are not codex:* agents. */
 const foreignAgents = new Set<string>()
-let models: Map<string, string[]> | null = null
+/** What model/list lists: each model's efforts and service tier ids. */
+let models: { efforts: Map<string, string[]>; tiers: Map<string, string[]> } | null = null
 /** `codex --version` as the running bridge's relay read it; undefined from a relay that does not report it. */
 let codexVersion: string | null | undefined
 let askChain: Promise<unknown> = Promise.resolve()
@@ -569,14 +572,17 @@ function releaseThread($: Engine, threadId: string): Promise<void> {
 
 // ------------------------------------------------------------ operations
 
-async function listModels($: Engine): Promise<Map<string, string[]>> {
+async function listModels($: Engine): Promise<NonNullable<typeof models>> {
   if (models) return models
-  const found = new Map<string, string[]>()
+  const found = { efforts: new Map<string, string[]>(), tiers: new Map<string, string[]>() }
   let cursor: string | null = null
   do {
-    const page: { data: { id: string; supportedReasoningEfforts: { reasoningEffort: string }[] }[]; nextCursor: string | null } =
+    const page: { data: { id: string; supportedReasoningEfforts: { reasoningEffort: string }[]; serviceTiers?: { id: string }[] }[]; nextCursor: string | null } =
       await rpc($, 'model/list', { includeHidden: true, cursor })
-    for (const model of page.data) found.set(model.id, model.supportedReasoningEfforts.map(one => one.reasoningEffort))
+    for (const model of page.data) {
+      found.efforts.set(model.id, model.supportedReasoningEfforts.map(one => one.reasoningEffort))
+      found.tiers.set(model.id, (model.serviceTiers ?? []).map(one => one.id))
+    }
     cursor = page.nextCursor
   } while (cursor)
   models = found
@@ -606,6 +612,7 @@ type JobInput = {
   effort: string
   sandbox: CodexSandbox
   approvals: CodexApprovals
+  serviceTier?: string
   cwd: string
   msgKey: string
 }
@@ -617,6 +624,7 @@ async function startThread($: Engine, input: JobInput): Promise<{ threadId: stri
     cwd: input.cwd,
     sandbox: sandboxMode(input.sandbox),
     ...approvalParams(input.approvals),
+    ...serviceTierParams(input.serviceTier),
     ephemeral: false,
     ...(await messagingFor($, input.msgKey)),
   })) as { thread: { id: string }; model: string }
@@ -639,6 +647,7 @@ async function newAgent($: Engine, id: string, threadId: string, input: JobInput
     effort: input.effort,
     sandbox: input.sandbox,
     approvals: input.approvals,
+    ...serviceTierParams(input.serviceTier),
     cwd: input.cwd,
     status: 'starting',
     currentTurnId: null,
@@ -1549,7 +1558,7 @@ export const register: Register = (on, options) => {
   // ---------------------------------------------------------- native agents
 
   // A codex:* spawn: the Codex thread starts before the subagent, so a bad model,
-  // effort or header refuses the Agent call itself; its turn starts with the
+  // effort, tier or header refuses the Agent call itself; its turn starts with the
   // prompt as given, header lines stripped, once the subagent's id is known.
   on('agent.spawn', async ($, e, next) => {
     const alias = aliasOfType(e.subagentType)
@@ -1610,10 +1619,11 @@ export const register: Register = (on, options) => {
         const outdated = codexVersionError(codexVersion)
         if (outdated) return { deny: `codex: ${outdated}` }
         const listed = await listModels($)
-        const model = modelFor(listed, alias)
+        const model = modelFor(listed.efforts, alias)
         const effort = header.effort ?? effortFor(defaults, alias)
+        const serviceTier = header.tier ?? defaults.tier
         const { sandbox, approvals } = permissionsFor(header, defaults)
-        const error = modelEffortError(listed, model, effort)
+        const error = modelEffortError(listed.efforts, model, effort) ?? (serviceTier ? modelTierError(listed.tiers, model, serviceTier) : undefined)
         if (error) return { deny: `codex: ${error}` }
         input = {
           description: taskLabel(e),
@@ -1624,6 +1634,7 @@ export const register: Register = (on, options) => {
           effort,
           sandbox,
           approvals,
+          serviceTier,
           cwd: e.cwd ?? (await $.session.cwd()),
           msgKey: crypto.randomUUID().replaceAll('-', ''),
         }

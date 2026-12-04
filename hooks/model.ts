@@ -298,12 +298,16 @@ export const approvalParams = (approvals: CodexApprovals) => ({
 
 export const textInput = (text: string) => [{ type: 'text', text, text_elements: [] }]
 
+/** A requested service tier, set on thread/start and thread/resume only: every turn of the thread inherits it. None requested: the Codex config decides. */
+export const serviceTierParams = (serviceTier: string | undefined) => (serviceTier ? { serviceTier } : {})
+
 export const threadResumeParams = (agent: CodexAgent, messaging: MessagingParams | undefined) => ({
   threadId: agent.threadId,
   model: agent.model,
   cwd: agent.cwd,
   sandbox: sandboxMode(agent.sandbox),
   ...approvalParams(agent.approvals),
+  ...serviceTierParams(agent.serviceTier),
   excludeTurns: true,
   ...messaging,
 })
@@ -327,6 +331,16 @@ export const modelEffortError = (models: Map<string, string[]>, model: string, e
   }
   if (!efforts.includes(effort)) return `Model ${model} does not take effort "${effort}". Its efforts: ${efforts.join(', ')}.`
   return undefined
+}
+
+/**
+ * Undefined when the model takes the tier: `default` (standard speed, over a Codex config that selects
+ * another), which every model takes, or one model/list lists for it. Otherwise the error naming its tiers:
+ * Codex itself drops an unknown tier or downgrades one the model lacks, silently.
+ */
+export const modelTierError = (tiers: Map<string, string[]>, model: string, tier: string): string | undefined => {
+  const valid = ['default', ...(tiers.get(model) ?? []).filter(id => id !== 'default')]
+  return valid.includes(tier) ? undefined : `Model ${model} does not take service tier "${tier}". Its tiers: ${valid.join(', ')}.`
 }
 
 // ------------------------------------------------------------ events
@@ -620,12 +634,12 @@ export function autoReviewDigest(params: Record<string, unknown>): string {
 
 // ------------------------------------------------------------ project config
 
-/** `effort` undefined: the model's own built-in (effortFor). */
-export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals }
+/** `effort` undefined: the model's own built-in (effortFor). `tier` only from the project: no userConfig sets it. */
+export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals; tier?: string }
 
 export const PROJECT_CONFIG = '.claude/codex.json'
 
-/** Parses a project's .claude/codex.json: optional defaults {effort, sandbox, approvals}. */
+/** Parses a project's .claude/codex.json: optional defaults {effort, sandbox, approvals, tier}. */
 export function parseProjectConfig(text: string, path: string): Partial<Defaults> {
   let parsed: unknown
   try {
@@ -636,7 +650,7 @@ export function parseProjectConfig(text: string, path: string): Partial<Defaults
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new CodexError(`${path} must hold a JSON object`)
   const config = parsed as Record<string, unknown>
   const out: Partial<Defaults> = {}
-  for (const key of ['effort', 'sandbox', 'approvals'] as const) {
+  for (const key of ['effort', 'sandbox', 'approvals', 'tier'] as const) {
     const value = config[key]
     if (value === undefined) continue
     if (typeof value !== 'string' || value === '') throw new CodexError(`${path}: "${key}" must be a non-empty string`)
@@ -644,6 +658,7 @@ export function parseProjectConfig(text: string, path: string): Partial<Defaults
     if (key === 'approvals' && !APPROVALS.includes(value as CodexApprovals)) throw new CodexError(`${path}: approvals must be one of ${APPROVALS.join(', ')}`)
     if (key === 'sandbox') out.sandbox = value as CodexSandbox
     else if (key === 'approvals') out.approvals = value as CodexApprovals
+    else if (key === 'tier') out.tier = value
     else out.effort = value
   }
   return out
@@ -667,6 +682,7 @@ export const effectiveDefaults = (settings: Settings, project: Partial<Defaults>
   effort: project.effort ?? settings.defaultEffort,
   sandbox: project.sandbox ?? settings.defaultSandbox,
   approvals: project.approvals ?? settings.defaultApprovals,
+  ...(project.tier ? { tier: project.tier } : {}),
 })
 
 /** The effort a `codex:<alias>` spawn runs with when its prompt sets none. */
@@ -764,7 +780,8 @@ export function agentDescription(alias: string, defaults: Defaults): string {
     'Optional header lines at the top of the prompt, stripped before Codex sees it:',
     `"effort: ${effortsOf(alias)}";`,
     `"sandbox: read-only|workspace-write|full-access" (OS-enforced; workspace-write writes only in the cwd plus the temp directory; default ${defaults.sandbox});`,
-    `"approvals: auto|ask|never|yolo" (default ${defaults.approvals}; auto: Codex's own reviewer decides escalations, looser than Claude's auto mode; ask: the user approves each; never: the sandbox alone decides; yolo: no sandbox and no approvals, ONLY when the user explicitly asked for it).`,
+    `"approvals: auto|ask|never|yolo" (default ${defaults.approvals}; auto: Codex's own reviewer decides escalations, looser than Claude's auto mode; ask: the user approves each; never: the sandbox alone decides; yolo: no sandbox and no approvals, ONLY when the user explicitly asked for it);`,
+    `"tier: default|<id>" (default: standard speed; another id must be a service tier the model lists, such as priority, Codex's fast mode, which uses quota faster; without this line the project's tier applies, else the Codex config's).`,
     `Project defaults: ${PROJECT_CONFIG}.`,
     'Codex may message you mid-task as this agent. SendMessage to it steers the running Codex turn, or starts a new turn on the same thread once it finished; TaskStop interrupts it.',
     'The Agent call accepts an optional `name` no running or recently finished agent has (auto-generated when omitted): other agents (Codex jobs through message_agent, Claude subagents through SendMessage) reach it by that name; list peer names in each prompt.',
@@ -782,13 +799,13 @@ export const WRAPPER_PROMPT = [
   'Never compose a message, status or report of your own: relay only text the tool returned, and never diagnose the tool yourself.',
 ].join(' ')
 
-const HEADER_KEYS = ['effort', 'sandbox', 'approvals'] as const
+const HEADER_KEYS = ['effort', 'sandbox', 'approvals', 'tier'] as const
 type HeaderKey = (typeof HEADER_KEYS)[number]
 export type PromptHeader = Partial<Record<HeaderKey, string>> & { body: string }
 
-const HEADER_LINE = /^[ \t]*(effort|sandbox|approvals)[ \t]*:[ \t]*(\S+)[ \t]*\r?$/i
+const HEADER_LINE = /^[ \t]*(effort|sandbox|approvals|tier)[ \t]*:[ \t]*(\S+)[ \t]*\r?$/i
 
-/** Reads the `effort:`, `sandbox:` and `approvals:` lines at the top of a prompt; `body` is the rest, as given. */
+/** Reads the `effort:`, `sandbox:`, `approvals:` and `tier:` lines at the top of a prompt; `body` is the rest, as given. */
 export function parseHeader(prompt: string): PromptHeader {
   const lines = prompt.split('\n')
   const header: PromptHeader = { body: prompt }
@@ -830,7 +847,7 @@ export function describeAgent(agent: CodexAgent, now: number): string {
   // Finish age omits seconds once at least a minute elapsed; runtime keeps them.
   const timing = isLive(agent) ? (time ? ` ${time}` : '') : time ? `, ran ${time}, finished ${elapsed(agent.turnEndedAt, now).replace(/m \d+s$/, 'm')} ago` : ''
   const doing = isLive(agent) ? agent.activity : (agent.lastTurnStatus ?? agent.status)
-  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.sandbox}, approvals ${agent.approvals}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
+  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.sandbox}, approvals ${agent.approvals}${agent.serviceTier ? `, tier ${agent.serviceTier}` : ''}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
 }
 
 export const RECENT_FINISHED_MS = 30 * 60_000

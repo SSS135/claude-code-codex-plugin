@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Added:
+
+- A `tier: <id>` prompt header line, or `tier` in a project's `.claude/codex.json`, runs a job on a Codex service tier: `default` (standard speed, over a Codex config that selects another) on every model, or one the model lists, such as `priority` (fast mode) (#26). The plugin sends it as `serviceTier` on `thread/start` and every `thread/resume`, so all the job's turns use it, and saves it with the job. A tier the model does not list in `model/list` refuses the Agent call. Without one nothing changes: Codex's config decides. `codex_list` and `codex_result` show a requested tier.
+
 Fixed:
 
 - The bridge daemon exits with status 0 on an orderly shutdown, even if the Codex app-server exits in response to a signal.

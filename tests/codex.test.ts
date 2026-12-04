@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock, Plugin } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, parseProjectConfig, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -66,8 +66,8 @@ type Fake = {
   shown: string[]
   /** Every ui.log line but debug ones. */
   logs: string[]
-  /** What model/list answers: [id, efforts], in any order. */
-  models: [string, string[]][]
+  /** What model/list answers: [id, efforts, service tier ids (absent: no serviceTiers field, as an older CLI)], in any order. */
+  models: [string, string[], string[]?][]
   clock: MockClock
   /** Bridge paths whose fetch the host refuses with this message, as a dead connection does. */
   fetchErrors: Record<string, string>
@@ -154,8 +154,8 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     shown: [],
     logs: [],
     models: [
-      ['gpt-6-luna', EFFORTS],
-      ['gpt-6.1-sol', [...EFFORTS, 'ultra']],
+      ['gpt-6-luna', EFFORTS, ['priority']],
+      ['gpt-6.1-sol', [...EFFORTS, 'ultra'], ['priority', 'ultrafast']],
     ],
     clock: mock.clock(on, { now }),
     fetchErrors: {},
@@ -300,7 +300,11 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     switch (rpc.method) {
       case 'model/list':
         return {
-          data: fake.models.map(([id, efforts]) => ({ id, supportedReasoningEfforts: efforts.map(reasoningEffort => ({ reasoningEffort })) })),
+          data: fake.models.map(([id, efforts, tiers]) => ({
+            id,
+            supportedReasoningEfforts: efforts.map(reasoningEffort => ({ reasoningEffort })),
+            ...(tiers ? { serviceTiers: tiers.map(tier => ({ id: tier, name: tier, description: '' })), defaultServiceTier: null } : {}),
+          })),
           nextCursor: null,
         }
       case 'thread/start':
@@ -557,6 +561,89 @@ test('parseHeader reads only the leading key lines and keeps the rest as given',
   expect(parseHeader('  effort:  HIGH \n\n\n  indented body\n')).toEqual({ effort: 'high', body: '  indented body\n' })
   expect(parseHeader('approvals: never\nsandbox: workspace-write\nbody')).toEqual({ approvals: 'never', sandbox: 'workspace-write', body: 'body' })
   expect(() => parseHeader('sandbox: a\nsandbox: b\nx')).toThrow('twice')
+  expect(parseHeader('Tier: Priority\neffort: low\nbody')).toEqual({ tier: 'priority', effort: 'low', body: 'body' })
+})
+
+const hasTier = (rpc: Rpc | undefined) => rpc !== undefined && 'serviceTier' in rpc.params
+
+test('tier: sent as serviceTier on thread/start and every thread/resume, never on turn/start; absent when none is asked for', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  // No tier: no serviceTier anywhere, and the job lines show none.
+  await spawn($, fake, 'x', { name: 'plain' })
+  expect(hasTier(fake.rpcs.find(rpc => rpc.method === 'thread/start'))).toBe(false)
+  expect(hasTier(fake.rpcs.find(rpc => rpc.method === 'turn/start'))).toBe(false)
+  expect((await agentsOf(fake)).a1?.serviceTier).toBeUndefined()
+
+  await spawn($, fake, 'tier: Priority\nsandbox: read-only\n\ny', { name: 'fast' })
+  const starts = fake.rpcs.filter(rpc => rpc.method === 'thread/start')
+  expect(starts[1]?.params).toMatchObject({ serviceTier: 'priority', sandbox: 'read-only' })
+  expect(fake.rpcs.filter(rpc => rpc.method === 'turn/start')[1]?.params).toMatchObject({ input: [{ text: 'y' }] })
+  expect(hasTier(fake.rpcs.filter(rpc => rpc.method === 'turn/start')[1])).toBe(false)
+  expect((await agentsOf(fake)).a2).toMatchObject({ serviceTier: 'priority' })
+  const listed = String((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).result)
+  expect(listed).toContain('a2 fast [gpt-6-luna/max, read-only, approvals auto, tier priority] running')
+  expect(listed).toContain('a1 plain [gpt-6-luna/max, workspace-write, approvals auto] running')
+  expect(String((await $.tool.call({ tool: 'mcp__codex__codex_result', id: 'fast' } as never)).result)).toContain(', tier priority]')
+  expect(String((await $.tool.call({ tool: 'mcp__codex__codex_result', id: 'plain' } as never)).result)).not.toContain('tier')
+
+  // Each ended turn releases its thread: the next one resumes it, the tier from the job's record.
+  for (const [thread, agentId] of [['th-1', 'a1'], ['th-2', 'a2']] as const) {
+    push(fake, note('turn/completed', { threadId: thread, turn: { id: `turn-${agentId.slice(1)}`, status: 'completed', items: [] } }))
+    await until(fake, async () => releases(fake).some(one => one.threadId === thread), `${thread} released`)
+  }
+  let before = fake.rpcs.length
+  expect(await send($, 'fast', 'next')).toEqual({ isDelivered: true })
+  expect(fake.rpcs.slice(before).map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
+  expect(fake.rpcs[before]?.params).toMatchObject({ threadId: 'th-2', serviceTier: 'priority' })
+  expect(hasTier(fake.rpcs[before + 1])).toBe(false)
+  before = fake.rpcs.length
+  expect(await send($, 'plain', 'next')).toEqual({ isDelivered: true })
+  expect(fake.rpcs.slice(before).map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
+  expect(hasTier(fake.rpcs[before])).toBe(false)
+  done(fake)
+})
+
+test('tier: one the model does not list refuses the spawn before any thread starts; default, standard speed, fits every model', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.models.push(['gpt-5.6-terra', EFFORTS])
+  await start($, fake)
+  for (const [prompt, type, reason] of [
+    ['tier: ultrafast\nx', 'codex:luna', 'Model gpt-6-luna does not take service tier "ultrafast". Its tiers: default, priority.'],
+    ['tier: flex\nx', 'codex:sol', 'Model gpt-6.1-sol does not take service tier "flex". Its tiers: default, priority, ultrafast.'],
+    ['tier: priority\nx', 'codex:terra', 'Model gpt-5.6-terra does not take service tier "priority". Its tiers: default.'],
+    ['tier: priority\ntier: priority\nx', 'codex:luna', 'sets tier twice'],
+  ] as const) {
+    const refused = await $.agent.spawn(spawnInput(prompt, { subagentType: type }))
+    expect(refused.deny).toContain(reason)
+  }
+  expect(fake.spawned).toEqual([])
+  expect(fake.rpcs.filter(rpc => rpc.method === 'thread/start')).toEqual([])
+  // The sol model lists ultrafast.
+  await spawn($, fake, 'tier: ultrafast\nx', { subagentType: 'codex:sol' })
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params).toMatchObject({ model: 'gpt-6.1-sol', serviceTier: 'ultrafast' })
+  // default is not in model/list, and the terra model lists no tiers at all.
+  await spawn($, fake, 'tier: Default\nx', { subagentType: 'codex:terra' })
+  expect(fake.rpcs.filter(rpc => rpc.method === 'thread/start')[1]?.params).toMatchObject({ model: 'gpt-5.6-terra', serviceTier: 'default' })
+  done(fake)
+})
+
+test('tier: a project .claude/codex.json sets it and a header line beats it', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, { '/work/.claude/codex.json': JSON.stringify({ tier: 'priority' }) })
+  await start($, fake)
+  expect(String(fake.registeredAgents[0]?.description)).toContain('"tier: default|<id>" (default: standard speed;')
+  await spawn($, fake, 'x')
+  await spawn($, fake, 'tier: ultrafast\ny', { subagentType: 'codex:sol' })
+  expect(fake.rpcs.filter(rpc => rpc.method === 'thread/start').map(rpc => rpc.params.serviceTier)).toEqual(['priority', 'ultrafast'])
+  // A project tier the model does not list refuses like a header one.
+  fake.files['/work/.claude/codex.json'] = JSON.stringify({ tier: 'ultrafast' })
+  expect((await $.agent.spawn(spawnInput('z'))).deny).toContain('does not take service tier "ultrafast"')
+  // A header default beats it: standard speed.
+  await spawn($, fake, 'tier: default\nz')
+  expect(fake.rpcs.filter(rpc => rpc.method === 'thread/start')[2]?.params).toMatchObject({ model: 'gpt-6-luna', serviceTier: 'default' })
+  expect(parseProjectConfig('{"tier": "priority", "effort": "low"}', 'c.json')).toEqual({ tier: 'priority', effort: 'low' })
+  expect(() => parseProjectConfig('{"tier": ""}', 'c.json')).toThrow('"tier" must be a non-empty string')
+  done(fake)
 })
 
 test('parseHeader accepts CRLF and mixed line endings without changing the body', () => {
@@ -1681,6 +1768,18 @@ const savedAgent = (id: string, extra: Partial<CodexAgent> = {}): CodexAgent => 
   startedAt: 1, updatedAt: 2, turnStartedAt: 1, turnEndedAt: 0, sessionId: 'old-session', ...extra,
 })
 
+test('tier: a job restored from disk after a restart resumes its thread with its saved tier', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: savedAgent('a1', { serviceTier: 'priority' }) }, LIST_NOW)
+  fake.agentList.push({ id: 'a1', type: 'codex:sol', name: 'helper' })
+  await start($, fake, { registry: 'http://127.0.0.1:5001/s3cret' })
+  expect(String((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).result)).toContain('[gpt-6.1-sol/high, full-access, approvals ask, tier priority] interrupted')
+  expect(await send($, 'helper', 'go on')).toEqual({ isDelivered: true })
+  expect(fake.rpcs.map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
+  expect(fake.rpcs[0]?.params).toMatchObject({ threadId: 'th-a1', serviceTier: 'priority' })
+  expect(hasTier(fake.rpcs[1])).toBe(false)
+  done(fake)
+})
+
 test('restart with an empty store restores native jobs from disk across session IDs, then resumes the real Codex thread before delivery', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on, {}, {}, { a1: savedAgent('a1'), elsewhere: savedAgent('elsewhere') }, LIST_NOW)
   fake.agentList.push({ id: 'a1', type: 'codex:sol', name: 'helper' })
@@ -1696,6 +1795,7 @@ test('restart with an empty store restores native jobs from disk across session 
   expect(await send($, 'helper', 'continue the saved work')).toEqual({ isDelivered: true })
   expect(fake.rpcs.map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
   expect(fake.rpcs[0]?.params).toMatchObject({ threadId: 'th-a1', model: 'gpt-6.1-sol', sandbox: 'danger-full-access', approvalPolicy: 'on-request' })
+  expect('serviceTier' in (fake.rpcs[0]?.params ?? {})).toBe(false)
   expect(fake.rpcs[1]?.params).toMatchObject({ threadId: 'th-a1', input: [{ text: 'continue the saved work' }], sandboxPolicy: { type: 'dangerFullAccess' } })
   expect(fake.delivered).toEqual([{ to: 'helper', text: 'continue the saved work' }])
   expect(fake.targets.filter(target => target.includes('/registry/')).every(target => target.startsWith(' http://127.0.0.1:5001/'))).toBe(true)
@@ -1991,6 +2091,37 @@ test('a capacity retry whose start throws is scheduled again, not failed; a norm
   // The refused start, then the one that ran.
   expect(startTexts(fake)).toEqual(['sleep 20', 'continue', 'continue'])
   expect(fake.disk.a1).toMatchObject({ status: 'idle', capacityRetries: 0 })
+  done(fake)
+})
+
+test('tier: a capacity retry runs on the thread still loaded, so its continue inherits the tier; after a Codex restart the next turn resumes with it', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake, 'tier: priority\nx')
+  push(fake, note('turn/completed', { threadId: 'th-1', turn: { id: 'turn-1', status: 'failed', error: { message: CAPACITY }, items: [] } }))
+  await until(fake, async () => (await agentsOf(fake)).a1?.status === 'starting', 'waiting to retry')
+  // The job waits live, so its turn end does not release the thread: the retry needs no thread/resume.
+  for (let i = 0; i < 5; i += 1) await fake.clock.settle()
+  expect(releases(fake)).toEqual([])
+  const before = fake.rpcs.length
+  fake.waitQueue = [completed('turn-2', 'DONE')]
+  expect(await pollAt($, fake, fake.disk.a1?.capacityRetryAt as number)).toBe('DONE')
+  expect(fake.rpcs.slice(before).map(rpc => rpc.method).filter(method => method === 'thread/resume' || method === 'turn/start')).toEqual(['turn/start'])
+  expect(startTexts(fake)).toEqual(['x', 'continue'])
+  expect(hasTier(fake.rpcs.filter(rpc => rpc.method === 'turn/start')[1])).toBe(false)
+
+  // A new Codex process while a retry waits loses the thread and ends the job interrupted: the next turn resumes the thread with the tier.
+  await spawn($, fake, 'tier: priority\ny')
+  push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-3', status: 'failed', error: { message: CAPACITY }, items: [] } }))
+  await until(fake, async () => (await agentsOf(fake)).a2?.status === 'starting', 'a2 waiting to retry')
+  await stopRelay(fake)
+  push(fake, { type: 'ready', socket: '/tmp/cxb-test/s', reattached: false, active: {} })
+  await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)
+  await until(fake, async () => (await agentsOf(fake)).a2?.status === 'interrupted', 'interrupted by the restart')
+  const resumedAt = fake.rpcs.length
+  expect(await send($, 'a2', 'go on')).toEqual({ isDelivered: true })
+  expect(fake.rpcs.slice(resumedAt).map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
+  expect(fake.rpcs[resumedAt]?.params).toMatchObject({ threadId: 'th-2', serviceTier: 'priority' })
   done(fake)
 })
 

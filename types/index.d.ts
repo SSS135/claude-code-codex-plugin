@@ -17,6 +17,8 @@ export type CodexAgent = {
   effort: string
   sandbox: CodexSandbox
   approvals: CodexApprovals
+  /** The Codex service tier the job asked for (prompt header or project config); absent: the Codex config decides. */
+  serviceTier?: string
   cwd: string
   status: CodexStatus
   /** The running turn, null when none runs. */
