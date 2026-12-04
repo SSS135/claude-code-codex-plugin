@@ -38,7 +38,7 @@ import {
   parseHeader,
   parseProjectConfig,
   permissionsFor,
-  repointCutReport,
+  repointDrainedReports,
   PROJECT_CONFIG,
   type BridgeEvent,
   bridgeStopReason,
@@ -92,6 +92,7 @@ import {
   type Settings,
   sorted,
   STILL_RUNNING,
+  fitCutReport,
   IDLE_NOTIFICATION_LIMITS,
   teammateAnswer,
   textInput,
@@ -969,6 +970,17 @@ async function recipient($: Engine, to: string): Promise<CodexAgent | undefined>
   return match(await read($, agentsAtom))
 }
 
+/**
+ * The Codex job a teammate (by the name its messages come from) runs: the job of the agent listed under that
+ * name, or, when none is listed (its wrapper ended), the session's job by that name. A listed agent that is
+ * not a Codex job's, such as a Claude teammate that took a finished job's name, has none.
+ */
+async function codexTeammate($: Engine, teammate: string): Promise<CodexAgent | undefined> {
+  const jobs = await read($, agentsAtom)
+  const listed = (await $.agent.list().catch(() => [])).find(info => info.name === teammate || info.teammateId?.startsWith(`${teammate}@`))
+  return listed ? jobs[listed.id] : sessionJob(jobs, await $.session.id(), teammate)
+}
+
 const missingThread = (id: string) => `No saved Codex thread for agent ${id}. Its job record is missing; start a new codex:* agent. Do not retry codex_await.`
 
 /** Native IDs remain authoritative when Claude restores agents under a different session ID. */
@@ -1092,10 +1104,13 @@ async function isHandbackRefused($: Engine, agentId: string, turnId: string): Pr
   return last?.toolUses.some(use => use.tool === HANDBACK_TOOL && use.isError === true) ?? false
 }
 
-/** Per wrapper, the report its last SubagentHandback call carried: where the engine refuses that call, the same text follows as the final answer. */
 /** Whether the debug log already says Claude Code cut a Codex teammate's report: once per process. */
 let isCutReported = false
 
+/**
+ * Per wrapper, the report its last SubagentHandback call carried, or a teammate's last final text: where the
+ * engine refuses that call, or steps the wrapper again in the same turn, the same text follows as the final answer.
+ */
 const handBackTexts = new Map<string, { turnId: string; text: string }>()
 
 const structuredTurns = new Map<string, { turnId: string; repairs: number; callId?: string; error?: string }>()
@@ -1767,6 +1782,7 @@ export const register: Register = (on, options) => {
         const report = handBack?.turnId === e.turnId ? handBack.text : isHandedBack(agent) ? noNewTurn(agent) : wrapperAnswer(agent)
         const key = handBackKey(agent)
         await patchAgent($, agent.id, () => ({ handedBackTurnId: key }))
+        handBackTexts.set(e.agentId, { turnId: e.turnId, text: report })
         return yield* textStep(e, teammateAnswer(report, agent.name))
       }
       // $.tool.list() is the session's tool pool, never this agent's: it lacks SubagentHandback even where
@@ -1811,23 +1827,51 @@ export const register: Register = (on, options) => {
     return yield* toolStep(e, AWAIT_TOOL, {})
   })
 
-  // A Codex teammate's report that Claude Code cut after all, though the wrapper kept it within
-  // IDLE_NOTIFICATION_LIMITS: this Claude Code's limits changed. Its note points to codex_result rather
-  // than to a SendMessage that waits for the agent's next turn, and the drift goes to the debug log only.
+  // A Codex teammate's idle notification as it reaches the session, before Claude Code reads it. The
+  // wrapper keeps the report within IDLE_NOTIFICATION_LIMITS, so one that Claude Code cut already, or that
+  // passes the frame it would halve when it reads it, means this Claude Code's limits changed: its result is
+  // cut here, the note pointing to codex_result rather than to a SendMessage that waits for the agent's next
+  // turn, and the drift goes to the debug log only.
   on('session.receive', async ($, e, next) => {
-    if (!('teammate' in e.origin) || !e.text.includes('[result truncated')) return next(e)
-    const teammate = e.origin.teammate
-    const jobs = await read($, agentsAtom)
-    const listed = (await $.agent.list().catch(() => [])).find(info => info.name === teammate || info.teammateId?.startsWith(`${teammate}@`))
-    const job = (listed ? jobs[listed.id] : undefined) ?? sessionJob(jobs, await $.session.id(), teammate)
-    const text = job ? repointCutReport(e.text, job.name) : undefined
+    if (!('teammate' in e.origin) || !(e.text.includes('[result truncated') || e.text.length > IDLE_NOTIFICATION_LIMITS.result)) return next(e)
+    const job = await codexTeammate($, e.origin.teammate)
+    const text = job ? fitCutReport(e.text, job.name) : undefined
     if (!job || text === undefined) return next(e)
     if (!isCutReported) {
       isCutReported = true
       const { result, frame } = IDLE_NOTIFICATION_LIMITS
-      $.ui.log(`codex: Claude Code cut ${job.name}'s report in its idle notification, though the wrapper kept it within ${result} characters and a ${frame}-character frame: this Claude Code's teammate limits have likely changed. Update IDLE_NOTIFICATION_LIMITS in hooks/model.ts (tests/limits.test.mjs reads them from the binary).`, { to: 'debug' })
+      $.ui.log(`codex: Claude Code cut ${job.name}'s report in its idle notification, or would have, though the wrapper kept it within ${result} characters and a ${frame}-character frame: this Claude Code's teammate limits have likely changed. Update IDLE_NOTIFICATION_LIMITS in hooks/model.ts.`, { to: 'debug' })
     }
     return next({ ...e, text })
+  }).catch((_$, e, next) => next(e))
+
+  // Teammates' messages delivered together share a budget (16,000 characters in Claude Code 2.1.336): the
+  // oldest results that do not fit become a note asking for them with SendMessage, after the receive hook
+  // ran. In the prompt that delivers them, a Codex teammate's note points to codex_result instead. Not on
+  // the `attachment` door, which a delivery mid-turn comes by: a hook there is skipped where a managed
+  // cc-plugin-sec-default runs first (#20), so such a delivery keeps Claude Code's note.
+  on('session.append', { door: ['prompt', 'note'] }, async ($, e, next) => {
+    const textOf = (block: { type: string; [field: string]: unknown }) => (block.type === 'text' && typeof block.text === 'string' ? block.text : undefined)
+    const texts = e.message.type === 'user' ? e.message.content.map(textOf).filter((text): text is string => text?.includes('[result truncated') === true) : []
+    if (texts.length === 0) return next(e)
+    const names = new Map<string, string | undefined>()
+    for (const text of texts) {
+      for (const [, teammate] of text.matchAll(/<teammate-message teammate_id="([^"]*)"/g)) {
+        if (teammate !== undefined && !names.has(teammate)) names.set(teammate, (await codexTeammate($, teammate))?.name)
+      }
+    }
+    if (![...names.values()].some(name => name !== undefined)) return next(e)
+    let isChanged = false
+    const content = e.message.content.map(block => {
+      const original = textOf(block)
+      const text = original === undefined ? undefined : repointDrainedReports(original, teammate => names.get(teammate))
+      if (text === undefined) return block
+      isChanged = true
+      return { ...block, text }
+    })
+    if (!isChanged) return next(e)
+    $.ui.log('codex: a Codex teammate\'s result did not fit the teammate results delivered together; its note points to codex_result', { to: 'debug' })
+    return next({ ...e, message: { ...e.message, content } })
   }).catch((_$, e, next) => next(e))
 
   // SendMessage to a codex:* agent goes to Codex first: a steer while its turn
