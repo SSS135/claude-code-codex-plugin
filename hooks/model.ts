@@ -786,7 +786,7 @@ const HEADER_KEYS = ['effort', 'sandbox', 'approvals'] as const
 type HeaderKey = (typeof HEADER_KEYS)[number]
 export type PromptHeader = Partial<Record<HeaderKey, string>> & { body: string }
 
-const HEADER_LINE = /^[ \t]*(effort|sandbox|approvals)[ \t]*:[ \t]*(\S+)[ \t]*$/i
+const HEADER_LINE = /^[ \t]*(effort|sandbox|approvals)[ \t]*:[ \t]*(\S+)[ \t]*\r?$/i
 
 /** Reads the `effort:`, `sandbox:` and `approvals:` lines at the top of a prompt; `body` is the rest, as given. */
 export function parseHeader(prompt: string): PromptHeader {
@@ -801,7 +801,7 @@ export function parseHeader(prompt: string): PromptHeader {
     header[key] = (match[2] as string).toLowerCase()
     count += 1
   }
-  if (count > 0) header.body = lines.slice(count).join('\n').replace(/^(?:[ \t]*\n)+/, '')
+  if (count > 0) header.body = lines.slice(count).join('\n').replace(/^(?:[ \t]*\r?\n)+/, '')
   return header
 }
 
