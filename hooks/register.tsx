@@ -91,6 +91,11 @@ import {
   type Settings,
   sorted,
   STILL_RUNNING,
+  deliveredTeammates,
+  isCutByEngine,
+  IDLE_NOTIFICATION_LIMITS,
+  repointDrainedReports,
+  teammateAnswer,
   textInput,
   threadResumeParams,
   TOOL_SPECS,
@@ -615,6 +620,7 @@ type JobInput = {
   serviceTier?: string
   cwd: string
   msgKey: string
+  teammate?: boolean
 }
 
 /** Starts and names the Codex thread; the turn starts once the subagent's id is known. */
@@ -648,6 +654,7 @@ async function newAgent($: Engine, id: string, threadId: string, input: JobInput
     sandbox: input.sandbox,
     approvals: input.approvals,
     ...serviceTierParams(input.serviceTier),
+    ...(input.teammate ? { teammate: true } : {}),
     cwd: input.cwd,
     status: 'starting',
     currentTurnId: null,
@@ -966,6 +973,32 @@ async function recipient($: Engine, to: string): Promise<CodexAgent | undefined>
   return match(await read($, agentsAtom))
 }
 
+/**
+ * The Codex job a teammate (by the name its messages come from) runs: the job of the teammate listed under
+ * that name (else of an agent listed under it), or, when none is listed (its wrapper ended), the session's one
+ * teammate job by that name. A listed agent that is not a Codex job's, such as a Claude teammate that took a
+ * finished job's name, has none.
+ */
+async function codexTeammate($: Engine, teammate: string): Promise<CodexAgent | undefined> {
+  return (await codexTeammates($))?.(teammate)
+}
+
+/** codexTeammate for several teammates, with one read of the agent list; undefined when it cannot be read. */
+async function codexTeammates($: Engine): Promise<((teammate: string) => CodexAgent | undefined) | undefined> {
+  // Unread, the list cannot tell a Claude teammate that took a saved job's name: none is matched.
+  const roster = await $.agent.list().catch(() => undefined)
+  if (!roster) return undefined
+  const jobs = await read($, agentsAtom)
+  const sessionId = await $.session.id()
+  return teammate => {
+    // The teammate by that name before any other agent of it; with none listed, only an unambiguous teammate job of this session.
+    const listed = roster.find(info => info.teammateId?.startsWith(`${teammate}@`)) ?? roster.find(info => info.name === teammate)
+    if (listed) return jobs[listed.id]
+    const saved = Object.values(jobs).filter(job => job.sessionId === sessionId && job.teammate === true && job.name === teammate)
+    return saved.length === 1 ? saved[0] : undefined
+  }
+}
+
 const missingThread = (id: string) => `No saved Codex thread for agent ${id}. Its job record is missing; start a new codex:* agent. Do not retry codex_await.`
 
 /** Native IDs remain authoritative when Claude restores agents under a different session ID. */
@@ -1089,8 +1122,20 @@ async function isHandbackRefused($: Engine, agentId: string, turnId: string): Pr
   return last?.toolUses.some(use => use.tool === HANDBACK_TOOL && use.isError === true) ?? false
 }
 
-/** Per wrapper, the report its last SubagentHandback call carried: where the engine refuses that call, the same text follows as the final answer. */
-const handBackTexts = new Map<string, { turnId: string; text: string }>()
+/** Whether the debug log already says Claude Code cut a Codex teammate's report: once per process. */
+let isCutReported = false
+
+/**
+ * Per wrapper, the report its last SubagentHandback call carried, or a teammate's last final text: where the
+ * engine refuses that call, or steps the wrapper again in the same turn, the same text follows as the final answer.
+ */
+const handBackTexts = new Map<string, { turnId: string; key: string; text: string }>()
+
+/** The report a wrapper's earlier step this turn sent, for the same ended Codex turn; undefined once another Codex turn ended. */
+function sentThisTurn(agentId: string, turnId: string, agent: CodexAgent): string | undefined {
+  const sent = handBackTexts.get(agentId)
+  return sent?.turnId === turnId && sent.key === handBackKey(agent) ? sent.text : undefined
+}
 
 const structuredTurns = new Map<string, { turnId: string; repairs: number; callId?: string; error?: string }>()
 /** shortcut: 2.1.319 exposes no request tools/schema; observe its enforcement row until the SDK exposes them. */
@@ -1637,6 +1682,7 @@ export const register: Register = (on, options) => {
           serviceTier,
           cwd: e.cwd ?? (await $.session.cwd()),
           msgKey: crypto.randomUUID().replaceAll('-', ''),
+          ...(e.isTeammate ? { teammate: true } : {}),
         }
         const thread = await startThread($, input)
         threadId = thread.threadId
@@ -1752,6 +1798,21 @@ export const register: Register = (on, options) => {
       }
       const tools = await $.tool.list()
       if (structuredRequired.has(e.agentId) || tools.some(tool => tool.name === 'StructuredOutput')) return yield* structuredStep($, e, wrapperAnswer(agent))
+      // A teammate reports through its idle notification, never SubagentHandback: no hand-back attempt, one
+      // step fewer. That notification cuts a long text, so a long report ends with where the rest is. The job
+      // records it at its spawn, or once the agent list tells (for a job saved before it did).
+      const isTeammate = agent.teammate === true ||
+        (await $.agent.list().catch(() => [])).find(info => info.id === e.agentId)?.teammateId !== undefined
+      // Saved once seen, so a later step whose list read fails still knows.
+      if (isTeammate && agent.teammate !== true) agent = (await patchAgent($, agent.id, () => ({ teammate: true }))) ?? agent
+      if (isTeammate) {
+        // An earlier step this turn sent this Codex turn's report (or tried a hand-back): it is still the one to send.
+        const report = sentThisTurn(e.agentId, e.turnId, agent) ?? (isHandedBack(agent) ? noNewTurn(agent) : wrapperAnswer(agent))
+        const key = handBackKey(agent)
+        await patchAgent($, agent.id, () => ({ handedBackTurnId: key }))
+        handBackTexts.set(e.agentId, { turnId: e.turnId, key, text: report })
+        return yield* textStep(e, teammateAnswer(report, agent.id))
+      }
       // $.tool.list() is the session's tool pool, never this agent's: it lacks SubagentHandback even where
       // the engine requires it (auto mode), so only a failed call tells that the engine does not offer it.
       const isRefused = await isHandbackRefused($, e.agentId, e.turnId)
@@ -1763,12 +1824,10 @@ export const register: Register = (on, options) => {
         const report = isHandedBack(agent) ? noNewTurn(agent) : wrapperAnswer(agent)
         const key = handBackKey(agent)
         await patchAgent($, agent.id, () => ({ handedBackTurnId: key }))
-        handBackTexts.set(e.agentId, { turnId: e.turnId, text: report })
+        handBackTexts.set(e.agentId, { turnId: e.turnId, key, text: report })
         return yield* toolStep(e, HANDBACK_TOOL, { message: report })
       }
-      const handBack = handBackTexts.get(e.agentId)
-      const text = handBack?.turnId === e.turnId ? handBack.text : wrapperAnswer(agent)
-      return yield* textStep(e, text)
+      return yield* textStep(e, sentThisTurn(e.agentId, e.turnId, agent) ?? wrapperAnswer(agent))
     }
     return yield* toolStep(e, AWAIT_TOOL, {})
   }).catch(async function* ($, e, next) {
@@ -1793,6 +1852,52 @@ export const register: Register = (on, options) => {
     $.ui.log(`codex: ${e.agentId}'s step failed (${failureText(next.error)}); it calls codex_await again`, { to: 'debug' })
     return yield* toolStep(e, AWAIT_TOOL, {})
   })
+
+  // A Codex teammate's report that Claude Code cut though the wrapper kept it within IDLE_NOTIFICATION_LIMITS:
+  // this Claude Code's limits changed. Detection only: the notification passes on unchanged, and one line goes
+  // to the debug log saying the limits need updating.
+  on('session.receive', async ($, e, next) => {
+    if (isCutReported || !('teammate' in e.origin) || !e.text.includes('[result truncated')) return next(e)
+    const job = await codexTeammate($, e.origin.teammate)
+    const sent = job ? handBackTexts.get(job.id) : undefined
+    if (job && sent && isCutByEngine(e.text, teammateAnswer(sent.text, job.id))) {
+      isCutReported = true
+      const { result, frame } = IDLE_NOTIFICATION_LIMITS
+      $.ui.log(`codex: Claude Code cut ${job.name}'s report in its idle notification, though the wrapper kept it within ${result} characters and a ${frame}-character frame: this Claude Code's teammate limits have likely changed, or it adds more to a teammate's text. Update IDLE_NOTIFICATION_LIMITS in hooks/model.ts.`, { to: 'debug' })
+    }
+    return next(e)
+  }).catch((_$, e, next) => next(e))
+
+  // Teammates' results Claude Code delivers together share a budget (16,000 characters in 2.1.337): the oldest
+  // that does not fit becomes a note asking for it with SendMessage, after the receive hook ran. For a Codex
+  // teammate, SendMessage starts a new Codex turn, so its note points to codex_result instead, which reads the
+  // report at once. The prompt delivering them comes by the `note` door, idle lead or busy (seen live in
+  // 2.1.337): main hooks that door already. Where sec-default skips it, or a delivery comes by another door,
+  // Claude Code's note stays.
+  on('session.append', { door: 'note' }, async ($, e, next) => {
+    if (e.message.type !== 'user' || e.origin.kind !== 'engine') return next(e)
+    const textOf = (block: { type: string; [field: string]: unknown }) => (block.type === 'text' && typeof block.text === 'string' ? block.text : undefined)
+    const drained = e.message.content.map(textOf).filter((text): text is string => text?.includes('<teammate-message') === true && text.includes('[result truncated'))
+    if (drained.length === 0) return next(e)
+    const codexJob = await codexTeammates($)
+    if (!codexJob) return next(e)
+    const refs = new Map(drained.flatMap(deliveredTeammates).map(teammate => {
+      const job = codexJob(teammate)
+      const sent = job ? handBackTexts.get(job.id) : undefined
+      return [teammate, job && { ref: job.id, sent: sent && teammateAnswer(sent.text, job.id) }] as const
+    }))
+    let isChanged = false
+    const content = e.message.content.map(block => {
+      const original = textOf(block)
+      const text = original === undefined ? undefined : repointDrainedReports(original, teammate => refs.get(teammate))
+      if (text === undefined) return block
+      isChanged = true
+      return { ...block, text }
+    })
+    if (!isChanged) return next(e)
+    $.ui.log("codex: a Codex teammate's report did not fit the teammate results Claude Code delivered together; its note points to codex_result", { to: 'debug' })
+    return next({ ...e, message: { ...e.message, content } })
+  }).catch((_$, e, next) => next(e))
 
   // SendMessage to a codex:* agent goes to Codex first: a steer while its turn
   // runs, a new turn on the thread once it ended (the delivery then resumes the

@@ -829,6 +829,140 @@ export function wrapperAnswer(agent: CodexAgent): string {
   return agent.lastMessage || '(Codex finished without a final message.)'
 }
 
+/**
+ * Claude Code's limits on a teammate's idle notification, as its builds 2.1.335 to 2.1.337 set them. They are
+ * not documented: should a release lower them, the session.receive hook's debug line says Claude Code cut a
+ * Codex teammate's report though the wrapper kept it within these.
+ * `result`: the teammate's final text, trimmed, is cut to this many characters and "[result truncated — ask
+ * the agent for the rest via SendMessage]" appended. `frame`: a notification whose JSON passes this many
+ * characters has its longest field halved until it fits, its result losing its end. Results delivered together
+ * also share a budget (16,000 characters): the oldest that does not fit loses its whole result to a note.
+ */
+export const IDLE_NOTIFICATION_LIMITS = { result: 4_000, frame: 6_608 } as const
+
+/**
+ * What a teammate wrapper sends whole: under the result cap with room for the trim, and with its JSON (quotes,
+ * backslashes and control characters escaped) under the frame with room for the notification's other fields
+ * (sender, time, a summary of at most 416 characters, keys: under 1,000 together).
+ */
+export const TEAMMATE_REPORT_LIMIT = IDLE_NOTIFICATION_LIMITS.result - 100
+export const TEAMMATE_REPORT_JSON_LIMIT = IDLE_NOTIFICATION_LIMITS.frame - 1_000
+
+/** The length of a text as JSON escapes it, without its quotes. */
+const jsonLength = (text: string): number => JSON.stringify(text).length - 2
+
+/**
+ * The first lines of `text` and `note` after them, at most `maxLength` characters and `maxJson` as JSON escapes
+ * them: ending on a line break when one is near, never on half a surrogate pair. A note too long to leave room
+ * shows no text at all.
+ */
+function headWithNote(text: string, note: (shown: number) => string, maxLength: number, maxJson: number): string {
+  // The note at its longest.
+  const noteLength = Math.max(note(text.length).length, jsonLength(note(text.length)))
+  let room = Math.max(0, Math.min(maxLength, maxJson) - noteLength)
+  let head = text.slice(0, room)
+  while (head.length > 0 && jsonLength(head) + noteLength > maxJson) {
+    room = Math.floor(room * 0.9)
+    head = head.slice(0, room)
+  }
+  if (head.length < text.length) {
+    const lineEnd = head.lastIndexOf('\n')
+    if (lineEnd > room / 2) head = head.slice(0, lineEnd)
+    if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1)
+  }
+  head = head.trimEnd()
+  return head + note(head.length)
+}
+
+/**
+ * A teammate wrapper's final text: the report whole when it fits the idle notification, else its first lines
+ * and where the rest is. `ref` names the job for codex_result: its agent id, which no other job shares (a
+ * name may be suffixed in the record, and codex_result matches names of every session).
+ */
+export function teammateAnswer(report: string, ref: string): string {
+  if (report.length <= TEAMMATE_REPORT_LIMIT && jsonLength(report) <= TEAMMATE_REPORT_JSON_LIMIT) return report
+  const note = (shown: number) =>
+    `\n\n[First ${shown} of ${report.length} characters: Claude Code cuts a teammate's longer report. codex_result ${ref} reads the whole report until the agent runs again.]`
+  return headWithNote(report, note, TEAMMATE_REPORT_LIMIT, TEAMMATE_REPORT_JSON_LIMIT)
+}
+
+/**
+ * The note Claude Code ends a teammate's result with when it cuts it to its cap: "[result truncated — ask the
+ * agent for the rest via SendMessage]", or "[result truncated]" where the agent cannot be messaged; after a
+ * line break, at the end of the result.
+ */
+const ENGINE_CUT_NOTE = /\n\[result truncated(?: \u2014 ask the agent for the rest via \w+)?\]$/
+
+/** A teammate's idle notification as Claude Code writes it to the lead's mailbox: one JSON object; undefined for any other text. */
+function idleNotification(text: string): (Record<string, unknown> & { result: string }) | undefined {
+  if (!text.trimStart().startsWith('{')) return undefined
+  try {
+    const frame: unknown = JSON.parse(text)
+    if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) return undefined
+    const record = frame as Record<string, unknown>
+    return record.type === 'idle_notification' && typeof record.result === 'string' ? (record as Record<string, unknown> & { result: string }) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether a Codex teammate's idle notification, as it reaches the session, carries a result Claude Code cut
+ * though the wrapper kept it within IDLE_NOTIFICATION_LIMITS: it ends with Claude Code's note and is not the
+ * text the wrapper sent (`sent`, trimmed as Claude Code trims it). A report that itself ends with such a line
+ * is the text sent; so is one whose kept text does not end as a part of it would (a delayed notification of
+ * another report). Undefined `sent` (the plugin reloaded since): not told.
+ */
+export function isCutByEngine(text: string, sent: string | undefined): boolean {
+  const frame = idleNotification(text)
+  const note = frame === undefined ? null : ENGINE_CUT_NOTE.exec(frame.result)
+  if (sent === undefined || frame === undefined || note === null || frame.result === sent.trim()) return false
+  const kept = frame.result.slice(0, note.index).trimEnd()
+  return kept.length > 0 && sent.includes(kept.slice(-200))
+}
+
+/**
+ * The note Claude Code puts in place of a teammate's result when the results it delivers together pass their
+ * budget (16,000 characters in 2.1.337), for the oldest that does not fit: "[result truncated — this drain's
+ * results exceeded N characters; ask the agent for it via SendMessage]", without the advice for a teammate
+ * that failed, or "[result truncated]" alone when the budget has no room for more; at the end of the result.
+ * Its advice, SendMessage, would start a new Codex turn to say again what codex_result reads at once.
+ */
+const DRAINED_NOTE = /\[result truncated(?: — this drain's results exceeded \d+ characters(?:; ask the agent for it via \w+)?)?\]$/
+
+/** The note this plugin puts in place of DRAINED_NOTE for a Codex teammate's report: `isWhole` when none of it is left. */
+export const drainedPointer = (ref: string, isWhole = true): string =>
+  `[Claude Code left out ${isWhole ? 'this report' : 'the rest of this report'}: the teammate results it delivered together passed its budget. codex_result ${ref} reads the whole report until the agent runs again.]`
+
+/** One teammate's message in a delivered prompt: `<teammate-message teammate_id="name" …>`, its one-line body, the close. */
+const TEAMMATE_MESSAGE = /(<teammate-message teammate_id="([^"]*)"[^>]*>\n)([^\n]*)(\n<\/teammate-message>)/g
+
+/** The teammates whose messages a delivered prompt carries, by the name in teammate_id. */
+export const deliveredTeammates = (text: string): string[] =>
+  [...new Set([...text.matchAll(TEAMMATE_MESSAGE)].map(match => match[2] as string))]
+
+/**
+ * A delivered prompt with each Codex teammate's idle notification whose result Claude Code cut there
+ * (DRAINED_NOTE) pointing to codex_result instead, what it kept before the note kept; undefined when nothing
+ * changed. `codexJob` gives, for a teammate's name, its Codex job's agent id and the text its wrapper last sent
+ * (undefined once the plugin reloaded), or undefined for any other teammate, whose note stays. A result that is
+ * the text sent stays, and so does one ending in a bare "[result truncated]" when that text is not known.
+ */
+export function repointDrainedReports(text: string, codexJob: (teammate: string) => { ref: string; sent: string | undefined } | undefined): string | undefined {
+  let isChanged = false
+  const repointed = text.replace(TEAMMATE_MESSAGE, (block: string, open: string, teammate: string, body: string, close: string) => {
+    const job = codexJob(teammate)
+    const frame = job === undefined ? undefined : idleNotification(body)
+    const note = frame === undefined ? null : DRAINED_NOTE.exec(frame.result)
+    if (job === undefined || frame === undefined || note === null || frame.result === job.sent?.trim()) return block
+    if (job.sent === undefined && note[0] === '[result truncated]') return block
+    const kept = frame.result.slice(0, note.index)
+    isChanged = true
+    return open + JSON.stringify({ ...frame, result: kept + drainedPointer(job.ref, kept.trim() === '') }) + close
+  })
+  return isChanged ? repointed : undefined
+}
+
 /** What handedBackTurnId records for the ended turn whose result the wrapper hands back. */
 export const handBackKey = (agent: CodexAgent): string => agent.lastTurnId ?? ''
 

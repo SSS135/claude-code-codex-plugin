@@ -51,6 +51,8 @@ export type CodexAgent = {
   stoppedAt?: number | null
   /** The Codex job whose relayed message last resumed the wrapper: the engine hands the wrapper's report to that job's wrapper, which never reads it, so main gets a copy (#18). */
   resumedBy?: string | null
+  /** Spawned as a teammate (agent.spawn's isTeammate): it reports in an idle notification, which cuts a long text, never through SubagentHandback. */
+  teammate?: boolean
   startedAt: number
   updatedAt: number
   turnStartedAt: number

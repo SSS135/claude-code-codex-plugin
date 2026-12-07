@@ -10,6 +10,7 @@ Fixed:
 
 - The bridge daemon exits with status 0 on an orderly shutdown, even if the Codex app-server exits in response to a signal.
 - Prompt headers such as `sandbox: read-only` are honored when pasted with Windows (CRLF) line endings.
+- A long Codex report no longer arrives cut mid-word without a pointer when its `codex:*` agent is a teammate (a named agent). Claude Code cuts a teammate's final text to 4,000 characters in its idle notification (and halves it when the notification's JSON passes 6,608 characters), then asks the parent to fetch the rest with `SendMessage`, which waits for the agent's next turn. The wrapper now sends a report that would not fit as its first lines, ending on a line break when one is near, with a note that `codex_result <agentId>` reads the whole report. Teammate wrappers also skip the `SubagentHandback` attempt that teammates are never offered, which saves one step. Subagents that are not teammates are unchanged: their reports are not cut. When several teammates' results arrive together and pass Claude Code's 16,000-character budget, a Codex teammate's report it leaves out now points to `codex_result <agentId>` too, instead of asking for it with `SendMessage`, which would start another Codex turn. Should a Claude Code release lower these limits, the debug log (only) says so when it cuts a Codex teammate's report.
 
 ## 1.0.19
 
