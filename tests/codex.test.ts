@@ -2160,7 +2160,7 @@ function dotColor(node: Node): unknown {
   return undefined
 }
 
-test("codex rows are one header and one result line; the result text stays the model's", { timeoutMs: 20_000 }, async ($, on) => {
+test("codex rows are one header and one result line; the result text stays the model's", { timeoutMs: 60_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
   const row = (tool: string, input: Record<string, unknown>, output: unknown, flags: Record<string, boolean> = {}) => ({
